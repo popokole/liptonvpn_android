@@ -7,6 +7,7 @@ import com.lipton.vpn.data.model.TxItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.text.SimpleDateFormat
@@ -18,14 +19,48 @@ class AppLogicTest {
 
     @Test fun subscriptionDomainMigrationPreservesTheLink() {
         val suffix = "/ABC%2F123?format=raw%2Bjson#profile"
-        val migrated = "https://api.onlinemeetgb.online$suffix"
-        assertEquals(migrated, normalizeSubscriptionUrl("https://api.videoload.tech$suffix"))
-        assertEquals(migrated, normalizeSubscriptionUrl("liptonvpn://sub.popokole.online$suffix"))
+        val migrated = "https://api.diskparington.online$suffix"
+        val legacy = listOf("api.onlinemeetgb.online", "api.videoload.tech", "sub.popokole.online")
+        assertEquals(listOf("api.diskparington.online") + legacy, SUBSCRIPTION_DOMAINS)
+        for (domain in SUBSCRIPTION_DOMAINS) {
+            for (prefix in listOf("https://$domain", "https://$domain:443", "liptonvpn://$domain")) {
+                validateSubscriptionUrl(prefix + suffix)
+                assertEquals(migrated, normalizeSubscriptionUrl(prefix + suffix))
+            }
+        }
+        for (domain in legacy) {
+            val url = "http://$domain:80$suffix"
+            validateSubscriptionUrl(url)
+            assertEquals(migrated, normalizeSubscriptionUrl(url))
+        }
+        assertEquals(migrated, normalizeSubscriptionUrl("HTTPS://API.ONLINEMEETGB.ONLINE$suffix"))
         assertEquals(migrated, normalizeSubscriptionUrl(migrated))
-        val unrelated = "https://api.videoload.tech.example.invalid$suffix"
-        assertEquals(unrelated, normalizeSubscriptionUrl(unrelated))
-        val nonstandardPort = "https://api.videoload.tech:9443$suffix"
-        assertEquals(nonstandardPort, normalizeSubscriptionUrl(nonstandardPort))
+    }
+
+    @Test fun invalidSubscriptionUrlsAreNeitherMigratedNorAccepted() {
+        val current = "api.diskparington.online"
+        for (url in listOf(
+            "https://api.videoload.tech.example.invalid/token",
+            "https://prefix.$current/token",
+            "https://$current@example.invalid/token",
+            "https://user:pass@api.onlinemeetgb.online/token",
+            "liptonvpn://@$current/token",
+            "liptonvpn://example.invalid/token",
+            "https://api.videoload.tech:9443/token",
+            "https://$current:80/token",
+            "https://$current:/token",
+            "liptonvpn://sub.popokole.online:8443/token",
+            "http://api.onlinemeetgb.online:443/token",
+            "http://$current/token",
+            "ftp://$current/token",
+            "prefixhttps://$current/token",
+            "https://$current/%ZZ",
+            "//$current/token",
+            "",
+        )) {
+            assertEquals(url, normalizeSubscriptionUrl(url))
+            assertThrows(IllegalArgumentException::class.java) { validateSubscriptionUrl(url) }
+        }
     }
 
     private val msk = TimeZone.getTimeZone("Europe/Moscow")

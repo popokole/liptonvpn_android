@@ -1,6 +1,5 @@
 package com.lipton.vpn.ui
 
-import com.lipton.vpn.data.defaultServer
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.ComponentActivity
@@ -44,10 +43,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,7 +63,6 @@ import androidx.navigation.compose.rememberNavController
 import com.lipton.vpn.BuildConfig
 import com.lipton.vpn.MainViewModel
 import com.lipton.vpn.UiState
-import com.lipton.vpn.service.LiptonVpnService.VpnStatus
 import com.lipton.vpn.NewsState
 import com.lipton.vpn.StatsState
 import com.lipton.vpn.ui.account.PaymentScreen
@@ -166,6 +161,7 @@ fun MainScreen(
     newsFlow: StateFlow<NewsState> = viewModel.news,
     startRoute: String? = null,
     fixtures: ScreenFixtures? = null,
+    onConnect: () -> Unit = {},
 ) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
@@ -195,7 +191,7 @@ fun MainScreen(
             onDismiss      = { viewModel.clearConnectionError() },
             onRetry        = {
                 viewModel.clearConnectionError()
-                viewModel.handleConnectToggle(activity)
+                onConnect()
             },
             onSwitchServer = { viewModel.switchToNextServer(activity) },
             onHelp         = {
@@ -203,15 +199,6 @@ fun MainScreen(
                 try { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(botUrl(state)))) } catch (_: Exception) {}
             },
         )
-    }
-
-    // Автоподключение при запуске
-    LaunchedEffect(state.loading) {
-        if (!state.loading && state.autoConnectOnLaunch && state.status == VpnStatus.DISCONNECTED) {
-            val serverId = state.activeServerId
-                ?: state.subscriptions.flatMap { it.servers }.defaultServer()?.id
-            if (serverId != null) viewModel.connect(activity, serverId)
-        }
     }
 
     val openTab: (LiptonTab) -> Unit = { tab ->
@@ -260,6 +247,7 @@ fun MainScreen(
                         state = state,
                         viewModel = viewModel,
                         activity = activity,
+                        onConnect = onConnect,
                         onOpenServers = { openTab(LiptonTab.SERVERS) },
                         onPay = openPayment,
                         onPromo = { sub(SubRoutes.PROMO) },

@@ -9,13 +9,8 @@ import android.content.Intent
 import android.widget.RemoteViews
 import com.lipton.vpn.MainActivity
 import com.lipton.vpn.R
-import com.lipton.vpn.data.SettingsManager
-import com.lipton.vpn.data.model.displayName
 import com.lipton.vpn.service.LiptonVpnService
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import com.lipton.vpn.service.LiptonVpnService.VpnStatus
 
 class LiptonServerWidget : AppWidgetProvider() {
 
@@ -23,7 +18,8 @@ class LiptonServerWidget : AppWidgetProvider() {
         const val ACTION_NEXT_SERVER = "com.lipton.vpn.WIDGET_NEXT_SERVER"
 
         fun updateWidget(context: Context, manager: AppWidgetManager, widgetId: Int) {
-            val connected = LiptonVpnService.isConnected
+            val status = widgetStatus()
+            val connected = status == VpnStatus.CONNECTED
             val views = RemoteViews(context.packageName, R.layout.widget_server)
 
             val remark = LiptonVpnService.currentServerRemark
@@ -35,20 +31,29 @@ class LiptonServerWidget : AppWidgetProvider() {
             )
             views.setTextViewText(
                 R.id.wsrv_status,
-                if (connected) "● Подключено" else "○ Отключено",
+                if (connected) "● ${status.widgetLabel}" else "○ ${status.widgetLabel}",
             )
             views.setTextColor(
                 R.id.wsrv_status,
                 if (connected) 0xFF34D058.toInt() else 0x8CB4F0C3.toInt(),
             )
 
-            val nextIntent = PendingIntent.getBroadcast(
+            val buttonIntent = if (status.isTransitioning) {
+                Intent(context, LiptonWidget::class.java).setAction(LiptonVpnService.ACTION_STOP)
+            } else {
+                Intent(context, LiptonServerWidget::class.java).setAction(ACTION_NEXT_SERVER)
+            }
+            views.setTextViewText(
+                R.id.wsrv_btn_label,
+                if (status.isTransitioning) status.widgetButtonLabel else "▶  Следующий",
+            )
+            val pendingIntent = PendingIntent.getBroadcast(
                 context,
                 widgetId + 30000,
-                Intent(context, LiptonServerWidget::class.java).setAction(ACTION_NEXT_SERVER),
+                buttonIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            views.setOnClickPendingIntent(R.id.wsrv_btn, nextIntent)
+            views.setOnClickPendingIntent(R.id.wsrv_btn, pendingIntent)
 
             val openIntent = PendingIntent.getActivity(
                 context,
@@ -70,8 +75,6 @@ class LiptonServerWidget : AppWidgetProvider() {
         }
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         ids.forEach { updateWidget(context, manager, it) }
     }
@@ -79,34 +82,9 @@ class LiptonServerWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action != ACTION_NEXT_SERVER) return
+        val status = widgetStatus()
+        if (status.isTransitioning) return
 
-        val pendingResult = goAsync()
-        scope.launch {
-            try {
-                val settings = SettingsManager(context)
-                val subs = settings.getSubscriptions()
-                val allServers = subs.flatMap { it.servers }
-                if (allServers.isEmpty()) return@launch
-
-                val currentId = settings.getActiveServerId()
-                val currentIdx = allServers.indexOfFirst { it.id == currentId }
-                val nextServer = allServers[(currentIdx + 1) % allServers.size]
-
-                settings.setActiveServerId(nextServer.id)
-
-                if (LiptonVpnService.isConnected) {
-                    context.startForegroundService(
-                        Intent(context, LiptonVpnService::class.java).apply {
-                            action = LiptonVpnService.ACTION_START
-                            putExtra(LiptonVpnService.EXTRA_SERVER_ID, nextServer.id)
-                        }
-                    )
-                }
-
-                refreshAll(context)
-            } finally {
-                pendingResult.finish()
-            }
-        }
+        requestWidgetServer(context, status, next = true)
     }
 }

@@ -11,13 +11,12 @@ android {
         applicationId "com.lipton.vpn"
         minSdk 24
         targetSdk 34
-        versionCode 49
-        versionName "1.4.10"
+        versionCode 50
+        versionName "1.5.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
-        ndk {
-            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64"
-        }
+        // Ship only ABIs that contain both Xray and tun2socks.
+        ndk { abiFilters "arm64-v8a" }
 
         externalNativeBuild {
             cmake {
@@ -49,11 +48,21 @@ android {
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
-        debug {
-            // Use release signing when keystore is available (CI or local with lipton.jks)
-            if (file("lipton.jks").exists() || System.getenv("KEYSTORE_PATH") != null) {
-                signingConfig signingConfigs.release
+        // Optional side-by-side APK. No access to the release signing key is needed.
+        if (project.hasProperty("localPreview")) {
+            preview {
+                initWith release
+                matchingFallbacks = ['release']
+                applicationIdSuffix ".preview"
+                signingConfig signingConfigs.debug
             }
+        }
+        debug {
+            if (project.hasProperty("qaX86Dir")) {
+                ndk { abiFilters "x86_64" }
+            }
+            applicationIdSuffix ".debug"
+            signingConfig signingConfigs.debug
             debuggable true
         }
     }
@@ -88,6 +97,9 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs = ['libs/jniLibs']
+        }
+        if (project.hasProperty("qaX86Dir")) {
+            debug.jniLibs.srcDir(project.property("qaX86Dir"))
         }
     }
 }

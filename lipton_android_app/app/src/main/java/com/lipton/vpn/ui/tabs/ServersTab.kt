@@ -2,7 +2,6 @@ package com.lipton.vpn.ui.tabs
 
 import androidx.compose.runtime.collectAsState
 import com.lipton.vpn.data.hideOffline
-import com.lipton.vpn.data.defaultServer
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -105,7 +104,7 @@ fun ServersTab(
     val news by viewModel.news.collectAsState()
     LaunchedEffect(Unit) { viewModel.loadNews() }
     val servers = hideOffline(state.subscriptions.flatMap { it.servers }, news.status, state.activeServerId)
-    val active = servers.find { it.id == state.activeServerId } ?: servers.defaultServer()
+    val active = state.displayServer(servers)
     val onBypassTariff = isBypassTariff(state)
     val auto = servers.firstOrNull { it.isAutoBalance() && !it.isBypassServer() }
     val bypassServers = servers.filter { it.isBypassServer() }
@@ -545,7 +544,7 @@ private fun BypassUpsellCard(state: UiState, sample: Server?, onBuy: () -> Unit)
 private fun EmptyServers(state: UiState) {
     val c = LiptonTheme.colors
     GlassCard(Modifier.fillMaxWidth()) {
-        Text("Серверов пока нет", style = MaterialTheme.typography.titleMedium, color = c.text)
+        Text(if (state.hasTunnel) "Сервер убран из подписки" else "Серверов пока нет", style = MaterialTheme.typography.titleMedium, color = c.text)
         Spacer(Modifier.height(6.dp))
         Text(
             when {

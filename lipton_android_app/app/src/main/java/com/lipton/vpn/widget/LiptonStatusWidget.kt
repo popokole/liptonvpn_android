@@ -11,18 +11,21 @@ import android.widget.RemoteViews
 import com.lipton.vpn.MainActivity
 import com.lipton.vpn.R
 import com.lipton.vpn.service.LiptonVpnService
+import com.lipton.vpn.service.LiptonVpnService.VpnStatus
 
 class LiptonStatusWidget : AppWidgetProvider() {
 
     companion object {
-        fun updateWidget(context: Context, manager: AppWidgetManager, widgetId: Int) {
-            val connected = LiptonVpnService.isConnected
+        fun updateWidget(
+            context: Context,
+            manager: AppWidgetManager,
+            widgetId: Int,
+            status: VpnStatus = widgetStatus(),
+        ) {
+            val connected = status == VpnStatus.CONNECTED
             val views = RemoteViews(context.packageName, R.layout.widget_status)
 
-            views.setTextViewText(
-                R.id.ws_status,
-                if (connected) "Подключено" else "Отключено",
-            )
+            views.setTextViewText(R.id.ws_status, status.widgetLabel)
             views.setTextColor(
                 R.id.ws_status,
                 if (connected) 0xFF34D058.toInt() else 0xFFEDFFF2.toInt(),
@@ -51,9 +54,11 @@ class LiptonStatusWidget : AppWidgetProvider() {
         }
 
         fun refreshAll(context: Context) {
+            // Сохраняем статус и до добавления первого виджета.
+            val status = widgetStatus()
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, LiptonStatusWidget::class.java))
-            ids.forEach { updateWidget(context, manager, it) }
+            ids.forEach { updateWidget(context, manager, it, status) }
         }
     }
 

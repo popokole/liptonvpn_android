@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -27,13 +28,20 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import com.lipton.vpn.service.LiptonNotificationHelper
+import com.lipton.vpn.service.LiptonVpnService
+import com.lipton.vpn.service.LiptonVpnService.VpnStatus
 import com.lipton.vpn.data.BannerLogic
 import com.lipton.vpn.ui.MainScreen
 import com.lipton.vpn.ui.components.ForceUpdateScreen
@@ -47,21 +55,18 @@ import com.lipton.vpn.ui.theme.isDark
 import com.lipton.vpn.worker.ExpiryCheckWorker
 import com.lipton.vpn.worker.LogCleanupWorker
 import com.lipton.vpn.worker.TrafficCheckWorker
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private var skipLaunchAutoConnect = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val serverId = viewModel.state.value.activeServerId
-                ?: viewModel.state.value.subscriptions.flatMap { it.servers }.defaultServer()?.id
-                ?: return@registerForActivityResult
-            viewModel.connect(this, serverId)
-        }
+        if (result.resultCode == Activity.RESULT_OK) connectSelectedServer(askPermission = false)
     }
 
     // Android 13+ требует явного запроса разрешения на уведомления
@@ -99,8 +104,7 @@ class MainActivity : ComponentActivity() {
 
         viewModel.setPermissionLauncher(vpnPermissionLauncher)
         viewModel.bindService(this)
-        handleDeepLink(intent)
-        handleShortcut(intent)
+        handleLaunchIntent(intent, restored = savedInstanceState != null)
 
         // Schedule background workers
         LiptonNotificationHelper.ensureChannels(this)
@@ -116,6 +120,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by viewModel.state.collectAsState()
+            var launchHandled by rememberSaveable { mutableStateOf(false) }
             LiptonTheme(appTheme = state.themeMode) {
                 ThemeRevealHost(currentTheme = state.themeMode, onApply = { viewModel.setThemeMode(it) }) {
                     Box(Modifier.fillMaxSize().background(LiptonTheme.colors.bg)) {
@@ -128,6 +133,16 @@ class MainActivity : ComponentActivity() {
                             state.isAuthed -> Root.MAIN
                             state.guest != null && state.authEntry == null -> Root.MAIN
                             else -> Root.AUTH
+                        }
+                        // Возврат на главный экран после ручного отключения не считается запуском.
+                        LaunchedEffect(state.loading) {
+                            if (state.loading || launchHandled) return@LaunchedEffect
+                            launchHandled = true
+                            if (!skipLaunchAutoConnect && root == Root.MAIN &&
+                                state.autoConnectOnLaunch && state.status == VpnStatus.DISCONNECTED
+                            ) {
+                                connectSelectedServer(askPermission = true)
+                            }
                         }
                         AnimatedContent(
                             targetState = root,
@@ -158,6 +173,7 @@ class MainActivity : ComponentActivity() {
                                     state = state,
                                     viewModel = viewModel,
                                     activity = this@MainActivity,
+                                    onConnect = { connectSelectedServer(askPermission = true) },
                                 )
                             }
                         }
@@ -184,9 +200,57 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleDeepLink(intent)
-        handleShortcut(intent)
+        handleLaunchIntent(intent)
         checkClipboard()
+    }
+
+    private fun handleLaunchIntent(intent: Intent?, restored: Boolean = false) {
+        when (intent?.action) {
+            LiptonNotificationHelper.ACTION_RECONNECT -> {
+                skipLaunchAutoConnect = true
+                if (!restored && LiptonNotificationHelper.consumeReconnect(this, intent)) {
+                    setIntent(intent)
+                    connectSelectedServer(askPermission = true)
+                }
+            }
+            "com.lipton.vpn.SHORTCUT_TOGGLE" -> {
+                skipLaunchAutoConnect = true
+                if (restored) return
+                when (LiptonVpnService.vpnState) {
+                    VpnStatus.CONNECTING, VpnStatus.CONNECTED -> viewModel.disconnect(this)
+                    VpnStatus.DISCONNECTED, VpnStatus.ERROR -> connectSelectedServer(askPermission = true)
+                    VpnStatus.DISCONNECTING -> Unit
+                }
+            }
+            else -> handleDeepLink(intent)
+        }
+    }
+
+    private fun connectSelectedServer(askPermission: Boolean) {
+        lifecycleScope.launch {
+            viewModel.state.first { !it.loading }
+            lifecycle.withResumed {
+                val state = viewModel.state.value
+                // Устаревшее нажатие не должно выключить или перезапустить работающий VPN.
+                if (state.status != VpnStatus.DISCONNECTED && state.status != VpnStatus.ERROR) return@withResumed
+                val serviceStatus = LiptonVpnService.vpnState
+                if (serviceStatus != VpnStatus.DISCONNECTED && serviceStatus != VpnStatus.ERROR) return@withResumed
+                if (!state.isAuthed && state.guest?.ended != false) return@withResumed
+                if (state.isAuthed && state.accountNoSub && state.dailyTrial == null) return@withResumed
+
+                val servers = state.subscriptions.flatMap { it.servers }
+                val server = servers.find { it.id == state.activeServerId }
+                    ?: servers.defaultServer()
+                    ?: return@withResumed
+                val permission = VpnService.prepare(this@MainActivity)
+                viewModel.clearConnectionError()
+                if (permission == null) {
+                    viewModel.connect(this@MainActivity, server.id)
+                } else if (askPermission) {
+                    vpnPermissionLauncher.launch(permission)
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -202,11 +266,6 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val text = cm.primaryClip?.getItemAt(0)?.text?.toString()
         viewModel.checkClipboard(this, text)
-    }
-
-    private fun handleShortcut(intent: Intent?) {
-        if (intent?.action != "com.lipton.vpn.SHORTCUT_TOGGLE") return
-        viewModel.handleConnectToggle(this)
     }
 
     private fun handleDeepLink(intent: Intent?) {

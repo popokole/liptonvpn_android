@@ -12,6 +12,7 @@ import android.net.VpnService
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -25,9 +26,11 @@ import com.lipton.vpn.data.model.Server
 import com.lipton.vpn.widget.LiptonWidget
 import com.lipton.vpn.service.LiptonNotificationHelper
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
-
-private const val UNEXPECTED_DISCONNECT_NOTIF_ID = 4000
 
 class LiptonVpnService : VpnService() {
 
@@ -38,9 +41,15 @@ class LiptonVpnService : VpnService() {
         private const val NOTIF_CHANNEL = "lipton_vpn"
         private const val NOTIF_ID = 1
         private const val TAG = "LiptonVPN"
+        // Linux delivers the child death signal when the thread that forked exits.
+        // An elastic IO worker may retire even while the application is alive.
+        private val nativeLauncher = java.util.concurrent.Executors.newSingleThreadExecutor { job ->
+            Thread(job, "VPN native launcher").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
 
-        @Volatile var isConnected: Boolean = false
+        @Volatile var vpnState: VpnStatus = VpnStatus.DISCONNECTED
             private set
+        val isConnected: Boolean get() = vpnState == VpnStatus.CONNECTED
 
         @Volatile var currentServerRemark: String = ""
             private set
@@ -64,21 +73,18 @@ class LiptonVpnService : VpnService() {
     }
 
     private val binder = LocalBinder()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var vpnInterface:     ParcelFileDescriptor? = null
     private var xrayProcess:      Process?              = null
     private var tun2socksPid:     Int                   = 0
     private var tun2socksPipe:    ParcelFileDescriptor? = null
-    private var currentServer:    Server?               = null
     private var splitTunnelApps:  List<String>          = emptyList()
     private var splitTunnelMode:  SplitMode             = SplitMode.ALL
     private var trafficJob:       Job?                  = null
 
-    var statusListener: ((VpnStatus) -> Unit)? = null
-    var logListener:    ((String)    -> Unit)? = null
-
-    private var xrayLogReader: java.io.BufferedReader? = null
+    @Volatile var statusListener: ((VpnStatus) -> Unit)? = null
+    @Volatile var logListener:    ((String)    -> Unit)? = null
 
     enum class VpnStatus { DISCONNECTED, CONNECTING, CONNECTED, DISCONNECTING, ERROR }
 
@@ -90,161 +96,282 @@ class LiptonVpnService : VpnService() {
             statusListener?.invoke(v)
         }
 
-    override fun onBind(intent: Intent): IBinder = binder
+    @Volatile var reconnecting: Boolean = false
+        private set
+
+    var targetServerId: String? = null
+        private set
+
+    private val lifecycleMutex = Mutex()
+    private var command: Job? = null
+    @Volatile private var generation = 0L
+    private var lastStartId = 0
+    private val probe = TunnelProbe()
+
+    override fun onBind(intent: Intent): IBinder? =
+        if (intent.action == SERVICE_INTERFACE) super.onBind(intent) else binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> {
-                // Запуск через startForegroundService: Android требует startForeground()
-                // в течение нескольких секунд, иначе ANR «не отвечает» — даже если
-                // ядро потом не стартует. Поэтому уведомление «Подключение…» — сразу.
+        lastStartId = startId
+        val explicitStart = intent?.action == ACTION_START
+        val stopping = intent?.action == ACTION_STOP
+        if (!stopping && !explicitStart && command?.isActive == true && status != VpnStatus.DISCONNECTING) return START_STICKY
+        val requestedId = intent?.getStringExtra(EXTRA_SERVER_ID)
+        if (stopping || (explicitStart && requestedId.isNullOrBlank())) {
+            stopRequested()
+            return START_NOT_STICKY
+        }
+
+        val token = ++generation
+        command?.cancel()
+        targetServerId = requestedId
+        publish(VpnStatus.CONNECTING)
+        try {
+            startForeground(NOTIF_ID, buildNotification("Подключение…"))
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось запустить службу VPN", e)
+            stopRequested()
+            return START_NOT_STICKY
+        }
+        command = scope.launch {
+            lifecycleMutex.withLock {
+                if (token != generation) return@withLock
                 try {
-                    startForeground(NOTIF_ID, buildNotification("Подключение…"))
-                } catch (e: Exception) {
-                    Log.e(TAG, "startForeground при запуске не удался", e)
-                }
-                val serverId = intent.getStringExtra(EXTRA_SERVER_ID)
-                if (serverId == null) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    return START_NOT_STICKY
-                }
-                scope.launch { startVpnForServer(serverId) }
-            }
-            ACTION_STOP  -> scope.launch { stopVpn() }
-            else -> {
-                // Запуск системой: «Постоянный VPN» (Always-on) после обновления
-                // или перезагрузки (action = VpnService.SERVICE_INTERFACE) либо
-                // перезапуск после гибели процесса (START_STICKY, intent == null).
-                // Раньше такой запуск игнорировался: сервис висел без туннеля, а при
-                // «Блокировать соединения без VPN» Android отрезал весь интернет.
-                // Подключаемся к последнему выбранному серверу.
-                try {
-                    startForeground(NOTIF_ID, buildNotification("Подключение…"))
-                } catch (e: Exception) {
-                    Log.e(TAG, "startForeground при системном запуске не удался", e)
-                }
-                scope.launch {
-                    if (isConnected) return@launch
-                    val settings = SettingsManager(applicationContext)
-                    val id = settings.getActiveServerId()
-                        ?: settings.getSubscriptions().flatMap { it.servers }.defaultServer()?.id
-                    if (id == null) {
-                        // Подключаться не к чему (вышли из аккаунта) — не висим впустую.
-                        withContext(Dispatchers.Main) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf()
-                        }
-                        return@launch
-                    }
-                    startVpnForServer(id)
+                    runConnection(requestedId, token, systemStart = !explicitStart)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    reportFailure(error)
+                    Log.e(TAG, "Ошибка подключения: ${error.javaClass.simpleName}")
+                    if (token == generation) publish(VpnStatus.ERROR)
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) { cleanupVpn() }
+                    if (token == generation) finishCommand()
                 }
             }
         }
         return START_STICKY
     }
 
-    // ─── Start VPN ────────────────────────────────────────────────────────────
-
-    private suspend fun startVpnForServer(serverId: String) {
-        val settings = SettingsManager(applicationContext)
-        val subs = settings.getSubscriptions()
-        val server = subs.flatMap { it.servers }.find { it.id == serverId } ?: run {
-            Log.e(TAG, "Сервер не найден: $serverId")
-            status = VpnStatus.ERROR
-            withContext(Dispatchers.Main) { stopForeground(STOP_FOREGROUND_REMOVE) }
-            return
-        }
-        startVpn(server, settings)
-        // Не подключились (нет ядра, сбой TUN и т.п.) — убираем «Подключение…».
-        if (!isConnected) withContext(Dispatchers.Main) { stopForeground(STOP_FOREGROUND_REMOVE) }
+    private fun reportFailure(error: Exception) {
+        val message = error.message.orEmpty().take(1024)
+        var topic: String? = null
+        message.reader().readDiagnosticLines { if (topic == null) topic = it }
+        logListener?.invoke("VPN: " + (topic ?: "error"))
     }
 
-    suspend fun startVpn(server: Server, settings: SettingsManager) = withContext(Dispatchers.Main) {
-        if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING) {
-            // Clean up without calling stopSelf() — service stays alive for reconnect
-            status = VpnStatus.DISCONNECTING
-            withContext(Dispatchers.IO) { cleanupVpn() }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            isConnected = false
+    private fun stopRequested() {
+        getSystemService(NotificationManager::class.java).cancel(LiptonNotificationHelper.DISCONNECT_NOTIFICATION_ID)
+        val token = ++generation
+        command?.cancel()
+        publish(VpnStatus.DISCONNECTING)
+        command = scope.launch {
+            lifecycleMutex.withLock {
+                if (token != generation) return@withLock
+                publish(VpnStatus.DISCONNECTED)
+                finishCommand()
+            }
+        }
+    }
+
+    private fun finishCommand() {
+        // Android may already have queued a newer start which has not reached us yet.
+        if (lastStartId == 0 || stopSelfResult(lastStartId)) stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onRevoke() {
+        val revoked = generation
+        scope.launch {
+            if (generation == revoked || VpnService.prepare(this@LiptonVpnService) != null) stopRequested()
+        }
+    }
+
+    // Only the latest command may publish state. The same lock owns all child
+    // processes, so an old pipe EOF can never stop a new connection.
+    private fun publish(next: VpnStatus, retry: Boolean = false, server: Server? = null) {
+        if (next == VpnStatus.DISCONNECTED || next == VpnStatus.ERROR) targetServerId = null
+        reconnecting = retry
+        currentServerRemark = server?.remark.orEmpty()
+        connectedAt = if (next == VpnStatus.CONNECTED) System.currentTimeMillis() else 0L
+        vpnState = next
+        status = next
+        runCatching { notifyWidgets() }
+    }
+
+    private suspend fun runConnection(requestedId: String?, token: Long, systemStart: Boolean) {
+        val settings = SettingsManager(applicationContext)
+        settings.repairServerIds()
+        val previousId = requestedId ?: settings.getActiveServerId()
+        val initial = settings.getSubscriptions().flatMap { it.servers }
+        val serverId = (initial.find { it.id == previousId }
+            ?: if (requestedId == null) initial.defaultServer() else null)?.id
+            ?: throw IllegalStateException("Нет выбранного сервера. Обновите подписку.")
+        if (token != generation) return
+        targetServerId = serverId
+        val changes = Channel<Unit>(Channel.CONFLATED)
+        val network = UnderlayMonitor(applicationContext) { changes.trySend(Unit) }
+        val budget = RecoveryBudget()
+        var hadConnection = false
+        var restarting = systemStart
+        try {
+            network.start()
+            while (currentCoroutineContext().isActive && token == generation) {
+                if (!network.online()) {
+                    publish(VpnStatus.CONNECTING, restarting)
+                    startForeground(NOTIF_ID, buildNotification("Ожидаем сеть…"))
+                    while (!network.online()) withTimeoutOrNull(5_000) { changes.receive() }
+                    delay(800)
+                }
+                val all = settings.getSubscriptions().flatMap { it.servers }
+                val server = all.find { it.id == serverId }
+                    ?: throw IllegalStateException("Сервер больше не входит в подписку")
+                val ended = CompletableDeferred<Unit>()
+                var retry = false
+                try {
+                    val httpPort = withContext(Dispatchers.IO) { startAttempt(server, settings, ended) }
+                    val verified = verifyStartupRoute({ network.revision.takeIf { network.online() } }) {
+                        probeUntilExit(httpPort, true, ended)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    check(!ended.isCompleted && xrayProcess?.running() == true) { "VPN остановился при запуске" }
+                    if (token != generation) return
+                    if (!network.online() || verified != network.revision) throw RouteChanged()
+                    startForeground(NOTIF_ID, buildNotification(server.remark, connected = true))
+                    publish(VpnStatus.CONNECTED, server = server)
+                    getSystemService(NotificationManager::class.java).cancel(LiptonNotificationHelper.DISCONNECT_NOTIFICATION_ID)
+                    startTrafficLedger(settings)
+                    hadConnection = true
+                    restarting = true
+                    watchTunnel(httpPort, network, changes, ended)
+                    retry = true
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    if (!restarting && network.online() && error !is RouteChanged) throw error
+                    reportFailure(error)
+                    retry = true
+                } finally {
+                    if (token == generation && retry) {
+                        publish(VpnStatus.CONNECTING, true)
+                        startForeground(NOTIF_ID, buildNotification("Восстановление соединения…"))
+                    }
+                    // Retain the Android TUN descriptor while recovering. Existing
+                    // routes then have no direct gap between two child processes.
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        cleanupVpn(keepTunnel = retry && hadConnection)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (!network.online()) continue
+                val delayMs = budget.nextDelayMs(SystemClock.elapsedRealtime())
+                if (delayMs == null) {
+                    runCatching {
+                        LiptonNotificationHelper.ensureChannels(this)
+                        LiptonNotificationHelper.showDisconnectNotification(this)
+                    }
+                    throw IllegalStateException("Сервер не отвечает после повторных попыток")
+                }
+                delay(delayMs)
+            }
+        } finally {
+            network.close()
+            changes.close()
+        }
+    }
+
+    private suspend fun startAttempt(server: Server, settings: SettingsManager, ended: CompletableDeferred<Unit>): Int {
+        val socksPort = settings.getSocksPort()
+        val httpPort = settings.getHttpPort()
+        splitTunnelApps = settings.getSplitTunnelApps()
+        splitTunnelMode = settings.getSplitTunnelMode()
+        val config = XrayConfigGenerator.generate(
+            server = server, socksPort = socksPort, httpPort = httpPort,
+            bypassRu = settings.getBypassRu(), bypassDomains = settings.getBypassDomains(),
+            verbose = settings.getVerboseLogs(),
+        )
+        val binary = findXrayBinary()
+        val geoDir = prepareGeoAssets(this)
+        currentCoroutineContext().ensureActive()
+        val pb = ProcessBuilder(binary, "run", "-config", "stdin:").redirectErrorStream(true)
+        pb.environment()["XRAY_LOCATION_ASSET"] = geoDir
+        val proc = pb.start()
+        xrayProcess = proc
+        streamLogs(proc, ended)
+        // Bound pipe writes even if the child dies or never reads stdin.
+        coroutineScope {
+            val writer = async(Dispatchers.IO) { proc.outputStream.bufferedWriter().use { it.write(config) } }
+            try {
+                check(withTimeoutOrNull(8_000L) { writer.await(); true } == true) { "Xray startup timeout" }
+            } finally {
+                // A cancelled parent must not wait on a full pipe before killing this child.
+                if (!writer.isCompleted && proc.running()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly() else proc.destroy()
+                }
+            }
+        }
+        val before = SystemClock.elapsedRealtime()
+        while (!ready(httpPort) || !ready(socksPort)) {
+            check(proc.running() && !ended.isCompleted) { "Xray завершился при запуске" }
+            check(SystemClock.elapsedRealtime() - before < 8_000L) { "Xray startup timeout" }
+            delay(100)
+        }
+        check(proc.running() && !ended.isCompleted) { "Xray не запущен" }
+        currentCoroutineContext().ensureActive()
+        if (vpnInterface == null) establishTunnel()
+        val tun = checkNotNull(vpnInterface) { "Не удалось создать VPN-интерфейс" }
+        currentCoroutineContext().ensureActive()
+        withContext(nativeLauncher) {
+            tun.dup().use { startTun2Socks(it.fd, socksPort, ended) }
+        }
+        return httpPort
+    }
+
+    private fun ready(port: Int): Boolean = try {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 200) }
+        true
+    } catch (_: java.io.IOException) { false }
+
+    private fun Process.running(): Boolean = try {
+        exitValue()
+        false
+    } catch (_: IllegalThreadStateException) { true }
+
+    private suspend fun probeUntilExit(port: Int, body: Boolean, ended: CompletableDeferred<Unit>) =
+        coroutineScope {
+            val check = async(Dispatchers.IO) { probe.check(port, body) }
+            try {
+                select<Boolean> {
+                    ended.onAwait { false }
+                    check.onAwait { it }
+                }
+            } finally { check.cancel() }
         }
 
-        status = VpnStatus.CONNECTING
-        currentServer = server
-
-        withContext(Dispatchers.IO) {
-            try {
-                // Диагностическая информация в логах
-                logListener?.invoke("=== LiptonVPN ${android.os.Build.VERSION.SDK_INT} / ${android.os.Build.SUPPORTED_ABIS.firstOrNull()} ===")
-                logListener?.invoke("Сервер: ${server.address}:${server.port} [${server.protocol}/${server.network}/${server.security}]")
-
-                val bypassRu = settings.getBypassRu()
-                val bypassDomains = settings.getBypassDomains()
-                val socksPort = settings.getSocksPort()
-                val httpPort = settings.getHttpPort()
-                splitTunnelApps = settings.getSplitTunnelApps()
-                splitTunnelMode = settings.getSplitTunnelMode()
-
-                val config = XrayConfigGenerator.generate(
-                    server = server,
-                    socksPort = socksPort,
-                    httpPort = httpPort,
-                    bypassRu = bypassRu,
-                    bypassDomains = bypassDomains,
-                    verbose = settings.getVerboseLogs(),
-                )
-
-                val xrayBin = findXrayBinary()
-                val configFile = File(filesDir, "xray_config.json").also { it.writeText(config) }
-                val geoDir = ensureGeoFiles()
-
-                stopXrayProcess()
-
-                val pb = ProcessBuilder(xrayBin, "-config", configFile.absolutePath)
-                    .redirectErrorStream(true)
-                pb.environment()["XRAY_LOCATION_ASSET"] = geoDir
-                xrayProcess = pb.start()
-
-                val connected = waitForXrayReady(xrayProcess!!)
-                if (!connected) {
-                    withContext(Dispatchers.Main) { status = VpnStatus.ERROR }
-                    stopXrayProcess()
-                    return@withContext
+    private suspend fun watchTunnel(
+        port: Int, network: UnderlayMonitor, changes: Channel<Unit>, ended: CompletableDeferred<Unit>,
+    ) {
+        var nextBody = SystemClock.elapsedRealtime() + 300_000L
+        var failures = 0
+        while (currentCoroutineContext().isActive) {
+            val changed = withTimeoutOrNull(if (failures == 0) 45_000L else 3_000L) {
+                select<Boolean> {
+                    ended.onAwait { false }
+                    changes.onReceive { true }
                 }
-
-                establishTunnel()
-                val tunPfd = vpnInterface ?: run {
-                    withContext(Dispatchers.Main) { status = VpnStatus.ERROR }
-                    return@withContext
-                }
-                // dup() creates a new fd without O_CLOEXEC so it survives exec() into tun2socks.
-                // detachFd() transfers ownership: the PFD won't close the fd on GC.
-                // NEVER fallback to tunPfd.fd — that raw int is owned by the PFD and
-                // will be closed by GC, giving tun2socks a dangling descriptor.
-                val tunFd = try {
-                    tunPfd.dup().detachFd()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Не удалось дублировать TUN fd", e)
-                    withContext(Dispatchers.Main) { status = VpnStatus.ERROR }
-                    return@withContext
-                }
-                startTun2Socks(tunFd, socksPort)
-                startForeground(NOTIF_ID, buildNotification(server.remark))
-                isConnected = true
-                currentServerRemark = server.remark
-                connectedAt = System.currentTimeMillis()
-                startTrafficLedger(settings)
-                notifyWidgets()
-                withContext(Dispatchers.Main) { status = VpnStatus.CONNECTED }
-                Log.i(TAG, "Подключено: ${server.remark}")
-
-                startLogCapture()
-                monitorXrayProcess()
-
-            } catch (e: Exception) {
-                Log.e(TAG, "Ошибка подключения", e)
-                withContext(Dispatchers.Main) { status = VpnStatus.ERROR }
-                cleanupVpn()
             }
+            if (ended.isCompleted || !network.online()) return
+            if (changed == true) {
+                delay(1_200)
+                changes.tryReceive()
+            }
+            if (ended.isCompleted || !network.online()) return
+            val body = failures > 0 || changed == true || SystemClock.elapsedRealtime() >= nextBody
+            val success = probeUntilExit(port, body, ended)
+            if (ended.isCompleted) return
+            if (success) {
+                if (body) nextBody = SystemClock.elapsedRealtime() + 300_000L
+                failures = 0
+            } else if (++failures >= 3) return
         }
     }
 
@@ -262,10 +389,8 @@ class LiptonVpnService : VpnService() {
             .addDnsServer("8.8.4.4")
             .setMtu(1280)
             .also { builder ->
-                // Не маршрутизируем адрес сервера через VPN
-                currentServer?.let { s ->
-                    try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
-                }
+                // The Xray child shares our UID. Its outbound sockets must not re-enter the TUN.
+                builder.addDisallowedApplication(packageName)
                 // Раздельное туннелирование: в режиме «Выбранные мимо VPN» отмеченные
                 // приложения идут напрямую; в режиме «Все через VPN» список не применяется.
                 excludedPackages(splitTunnelMode, splitTunnelApps, packageName).forEach { pkg ->
@@ -273,19 +398,6 @@ class LiptonVpnService : VpnService() {
                 }
             }
             .establish()
-    }
-
-    // ─── Stop VPN ─────────────────────────────────────────────────────────────
-
-    suspend fun stopVpn() = withContext(Dispatchers.Main) {
-        status = VpnStatus.DISCONNECTING
-        withContext(Dispatchers.IO) { cleanupVpn() }
-        isConnected = false
-        currentServerRemark = ""
-        notifyWidgets()
-        status = VpnStatus.DISCONNECTED
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     // ─── Трафик по дням ──────────────────────────────────────────────────────
@@ -321,24 +433,23 @@ class LiptonVpnService : VpnService() {
         }
     }
 
-    private fun cleanupVpn() {
+    private fun cleanupVpn(keepTunnel: Boolean = false) {
         trafficJob?.cancel()
         trafficJob = null
-        connectedAt = 0L
-        // Kill tun2socks first and wait for it to die — it holds a dup'd TUN fd.
-        // Only after the process exits are its fds closed, allowing vpnInterface.close()
-        // to release the last reference to the TUN device and remove the system key icon.
         stopTun2SocksProcess()
-        try { vpnInterface?.close() } catch (_: Exception) {}
-        vpnInterface = null
-        stopXrayProcess()
-        try { xrayLogReader?.close() } catch (_: Exception) {}
-        xrayLogReader = null
-    }
-
-    private fun stopXrayProcess() {
+        if (!keepTunnel) {
+            try { vpnInterface?.close() } catch (_: Exception) {}
+            vpnInterface = null
+        }
         xrayProcess?.let { proc ->
-            try { proc.destroy(); proc.waitFor() } catch (_: Exception) {}
+            runCatching {
+                proc.destroy()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !proc.waitFor(750, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                    proc.waitFor(750, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            }
         }
         xrayProcess = null
     }
@@ -367,148 +478,51 @@ class LiptonVpnService : VpnService() {
         throw Exception("libxray.so не найден в $nativeDir")
     }
 
-    private fun startTun2Socks(tunFd: Int, socksPort: Int) {
-        val nativeDir = applicationInfo.nativeLibraryDir
-        val bin = File(nativeDir, "libtun2socks.so")
-        if (!bin.exists()) {
-            Log.w(TAG, "libtun2socks.so не найден")
-            logListener?.invoke("[tun2socks] ОШИБКА: libtun2socks.so не найден в $nativeDir")
-            try { ParcelFileDescriptor.adoptFd(tunFd).close() } catch (_: Exception) {}
-            return
-        }
-        bin.setExecutable(true, true)
-        stopTun2SocksProcess()
-
-        Log.i(TAG, "tun2socks: запуск с fd=$tunFd, proxy=socks5://127.0.0.1:$socksPort")
-
-        // ProcessBuilder закрывает все fd > 2 перед exec() — нативный спаунер этого не делает,
-        // поэтому TUN fd корректно наследуется tun2socks.
+    private fun startTun2Socks(tunFd: Int, socksPort: Int, ended: CompletableDeferred<Unit>) {
+        val binary = File(applicationInfo.nativeLibraryDir, "libtun2socks.so")
+        check(binary.isFile && binary.canExecute()) { "Компонент VPN недоступен для этого устройства" }
+        // nativeSpawn inherits the duplicate, which the caller closes after exec.
         val result = nativeSpawn(arrayOf(
-            bin.absolutePath,
+            binary.absolutePath,
             "-device", "fd://$tunFd",
-            "-proxy",  "socks5://127.0.0.1:$socksPort",
-            "-loglevel", "info",
+            "-proxy", "socks5://127.0.0.1:$socksPort",
+            "-loglevel", "warn",
         ))
-
-        // Close our copy of tunFd — tun2socks has its own inherited copy after fork().
-        // If we don't close it, the TUN device stays open even after tun2socks dies and
-        // vpnInterface.close() is called, so the system VPN key icon never disappears.
-        try { ParcelFileDescriptor.adoptFd(tunFd).close() } catch (_: Exception) {}
-
-        if (result == null || result[0] <= 0) {
-            Log.e(TAG, "tun2socks: nativeSpawn вернул null или pid<=0")
-            logListener?.invoke("[tun2socks] ОШИБКА: не удалось запустить процесс")
-            return
+        check(result != null && result.size == 2 && result[0] > 0 && result[1] >= 0) {
+            "Не удалось запустить tun2socks"
         }
-
-        tun2socksPid  = result[0]
-        tun2socksPipe = ParcelFileDescriptor.adoptFd(result[1])
-
-        logListener?.invoke("[tun2socks] запущен: pid=$tun2socksPid, fd=$tunFd -> socks5:127.0.0.1:$socksPort")
-
-        // Читаем вывод и мониторим завершение через pipe (EOF = процесс умер)
+        tun2socksPid = result[0]
+        val pipe = ParcelFileDescriptor.adoptFd(result[1])
+        tun2socksPipe = pipe
         scope.launch(Dispatchers.IO) {
             try {
-                val pipe = tun2socksPipe ?: return@launch
-                java.io.FileInputStream(pipe.fileDescriptor).bufferedReader().use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        val l = line!!
-                        Log.d(TAG, "[tun2socks] $l")
-                        logListener?.invoke("[tun2socks] $l")
-                    }
+                ParcelFileDescriptor.AutoCloseInputStream(pipe).bufferedReader().use { reader ->
+                    reader.readDiagnosticLines { if (!ended.isCompleted) logListener?.invoke("[tun2socks] $it") }
                 }
-                // EOF — процесс завершился
-                if (status != VpnStatus.DISCONNECTING && status != VpnStatus.DISCONNECTED) {
-                    Log.e(TAG, "tun2socks завершился неожиданно")
-                    logListener?.invoke("[tun2socks] процесс завершился, VPN остановлен")
-                    LiptonNotificationHelper.ensureChannels(this@LiptonVpnService)
-                    LiptonNotificationHelper.showDisconnectNotification(this@LiptonVpnService)
-                    isConnected = false
-                    currentServerRemark = ""
-                    notifyWidgets()
-                    withContext(Dispatchers.Main) { status = VpnStatus.DISCONNECTED }
-                    cleanupVpn()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun ensureGeoFiles(): String {
-        val geoDir = File(filesDir, "xray").also { it.mkdirs() }
-        listOf("geoip.dat", "geosite.dat").forEach { name ->
-            val dest = File(geoDir, name)
-            if (!dest.exists()) {
-                try {
-                    assets.open("xray/$name").use { input ->
-                        dest.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    Log.i(TAG, "Скопирован $name -> ${dest.absolutePath}")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Не найден assets/xray/$name: ${e.message}")
-                }
+            } catch (_: java.io.IOException) {
+                // Pipe closure also wakes this reader on a requested disconnect.
+            } finally {
+                ended.complete(Unit)
             }
         }
-        return geoDir.absolutePath
     }
 
-    private fun waitForXrayReady(proc: Process): Boolean {
-        val reader = proc.inputStream.bufferedReader()
-        xrayLogReader = reader
-        val deadline = System.currentTimeMillis() + 8000
-        try {
-            while (System.currentTimeMillis() < deadline) {
-                if (!proc.isAlive) return false
-                val line = reader.readLine() ?: break
-                Log.d(TAG, "[xray] $line")
-                logListener?.invoke(line)
-                if (line.contains("started") || line.contains("Running") || line.contains("[Warning]")) {
-                    return true
-                }
-            }
-        } catch (_: Exception) {}
-        return proc.isAlive
-    }
-
-    private fun startLogCapture() {
+    private fun streamLogs(proc: Process, ended: CompletableDeferred<Unit>) {
         scope.launch(Dispatchers.IO) {
-            val reader = xrayLogReader ?: return@launch
             try {
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val l = line!!
-                    Log.d(TAG, "[xray] $l")
-                    logListener?.invoke(l)
+                proc.inputStream.bufferedReader().use { reader ->
+                    reader.readDiagnosticLines { if (!ended.isCompleted) logListener?.invoke(it) }
                 }
-            } catch (_: Exception) {}
+            } catch (_: java.io.IOException) { /* process teardown */ }
         }
-    }
-
-    private fun monitorXrayProcess() {
         scope.launch(Dispatchers.IO) {
-            try {
-                xrayProcess?.waitFor()
-                if (status == VpnStatus.CONNECTED) {
-                    Log.e(TAG, "xray завершился неожиданно")
-                    LiptonNotificationHelper.ensureChannels(this@LiptonVpnService)
-                    LiptonNotificationHelper.showDisconnectNotification(this@LiptonVpnService)
-                    isConnected = false
-                    currentServerRemark = ""
-                    notifyWidgets()
-                    withContext(Dispatchers.Main) { status = VpnStatus.DISCONNECTED }
-                    cleanupVpn()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            } catch (_: Exception) {}
+            try { proc.waitFor() } finally { ended.complete(Unit) }
         }
     }
 
     // ─── Notification ─────────────────────────────────────────────────────────
 
-    private fun buildNotification(serverName: String): Notification {
+    private fun buildNotification(serverName: String, connected: Boolean = false): Notification {
         createNotifChannel()
         val pendingIntent = PendingIntent.getActivity(
             this, 0,
@@ -521,7 +535,8 @@ class LiptonVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, NOTIF_CHANNEL)
-            .setContentTitle("LiptonVPN подключён")
+            .setContentTitle(if (connected) "LiptonVPN подключён" else "LiptonVPN")
+            .setOnlyAlertOnce(true)
             .setContentText(serverName.replace(Regex("[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]\\s*"), "").trim())
             .setSmallIcon(R.drawable.ic_notif)
             .setContentIntent(pendingIntent)
@@ -550,20 +565,11 @@ class LiptonVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        isConnected = false
-        currentServerRemark = ""
-        connectedAt = 0L
-        notifyWidgets()
-        scope.cancel()
-        val pid = tun2socksPid
-        if (pid > 0) try { nativeKill(pid) } catch (_: Exception) {}
-        tun2socksPid = 0
-        try { tun2socksPipe?.close() } catch (_: Exception) {}
-        tun2socksPipe = null
-        try { xrayProcess?.destroy() } catch (_: Exception) {}
-        xrayProcess = null
-        try { vpnInterface?.close() } catch (_: Exception) {}
-        vpnInterface = null
+        generation++
+        scope.cancel() // The running command owns teardown, even during cancellation.
+        publish(VpnStatus.DISCONNECTED)
+        statusListener = null
+        logListener = null
         super.onDestroy()
     }
 }

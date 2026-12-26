@@ -42,6 +42,7 @@ class SettingsManager(private val context: Context) {
         private val KEY_AUTH_ACCESS       = stringPreferencesKey("auth_access")
         private val KEY_AUTH_REFRESH      = stringPreferencesKey("auth_refresh")
         private val KEY_AUTH_EXPIRES      = longPreferencesKey("auth_expires_at")
+        private val KEY_AUTH_SESSION      = stringPreferencesKey("auth_session")
 
         // ─── Редизайн: новости, трафик по дням, уведомления, раздельное туннелирование ──
         private val KEY_NEWS_READ         = stringPreferencesKey("news_read_ids")
@@ -58,7 +59,6 @@ class SettingsManager(private val context: Context) {
         private val KEY_VERBOSE_LOGS      = booleanPreferencesKey("verbose_logs")
         private val MAP_LONG_TYPE  = object : TypeToken<Map<String, Long>>() {}.type
 
-        private val SUB_TYPE       = object : TypeToken<List<Subscription>>() {}.type
         private val STR_LIST_TYPE  = object : TypeToken<List<String>>() {}.type
         private val MAP_BOOL_TYPE  = object : TypeToken<MutableMap<String, Boolean>>() {}.type
     }
@@ -66,26 +66,44 @@ class SettingsManager(private val context: Context) {
     // ─── HWID ────────────────────────────────────────────────────────────────
 
     suspend fun getHwid(): String {
-        val prefs = context.dataStore.data.first()
-        var hwid = prefs[KEY_HWID]
-        if (hwid.isNullOrBlank()) {
-            hwid = UUID.randomUUID().toString()
-            context.dataStore.edit { it[KEY_HWID] = hwid }
+        context.dataStore.data.first()[KEY_HWID]?.takeIf { it.isNotBlank() }?.let { return it }
+        // Parallel account sync and a manual refresh must register the same device.
+        val prefs = context.dataStore.edit {
+            if (it[KEY_HWID].isNullOrBlank()) it[KEY_HWID] = UUID.randomUUID().toString()
         }
-        return hwid
+        return checkNotNull(prefs[KEY_HWID])
     }
 
     // ─── Subscriptions ────────────────────────────────────────────────────────
 
-    val subscriptionsFlow: Flow<List<Subscription>> = context.dataStore.data.map { prefs ->
-        val json = prefs[KEY_SUBS] ?: return@map emptyList()
-        try { gson.fromJson(json, SUB_TYPE) ?: emptyList() } catch (e: Exception) { emptyList() }
-    }
+    private val subscriptionCache = SubscriptionCache(context.dataStore, KEY_SUBS)
+    val subscriptionsFlow: Flow<List<Subscription>> = subscriptionCache.flow
 
     suspend fun getSubscriptions(): List<Subscription> = subscriptionsFlow.first()
 
     suspend fun saveSubscriptions(subs: List<Subscription>) {
-        context.dataStore.edit { it[KEY_SUBS] = gson.toJson(subs) }
+        subscriptionCache.update(requireValid = true) { subs }
+    }
+
+    internal suspend fun updateSubscriptions(
+        transform: (List<Subscription>) -> List<Subscription>,
+    ): List<Subscription> = subscriptionCache.update(transform = transform)
+
+    internal suspend fun updateSubscriptionsForSession(
+        sessionId: String?,
+        transform: (List<Subscription>) -> List<Subscription>,
+    ): List<Subscription> = subscriptionCache.update(
+        requireValid = true,
+        checkOwner = { prefs ->
+            val owner = if (prefs[KEY_AUTH_REFRESH].isNullOrBlank()) null else prefs[KEY_AUTH_SESSION].orEmpty()
+            check(owner == sessionId) { "Аккаунт изменился. Обновите список серверов." }
+        },
+        transform = transform,
+    )
+
+    /** Вызывается при запуске до выбора активного сервера. ID общие для всех подписок. */
+    internal suspend fun repairServerIds() {
+        subscriptionCache.repairServerIds()
     }
 
     // ─── Active server ────────────────────────────────────────────────────────
@@ -93,6 +111,18 @@ class SettingsManager(private val context: Context) {
     val activeServerIdFlow: Flow<String?> = context.dataStore.data.map { it[KEY_ACTIVE_SERVER] }
 
     suspend fun getActiveServerId(): String? = context.dataStore.data.first()[KEY_ACTIVE_SERVER]
+
+    internal suspend fun selectForSession(owner: String, previous: String?, next: String): Boolean {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            if (!prefs[KEY_AUTH_REFRESH].isNullOrBlank() && prefs[KEY_AUTH_SESSION].orEmpty() == owner &&
+                prefs[KEY_ACTIVE_SERVER] == previous) {
+                prefs[KEY_ACTIVE_SERVER] = next
+                changed = true
+            }
+        }
+        return changed
+    }
 
     suspend fun setActiveServerId(id: String?) {
         context.dataStore.edit { prefs ->
@@ -229,34 +259,93 @@ class SettingsManager(private val context: Context) {
 
     // ─── Аккаунт: токены доступа ───────────────────────────────────────────────
 
-    data class AuthTokens(val access: String, val refresh: String, val expiresAt: Long)
+    data class AuthTokens(
+        val access: String, val refresh: String, val expiresAt: Long,
+        // Новый вход меняет ID даже при совпадении токенов. Refresh сохраняет ID.
+        val sessionId: String = UUID.randomUUID().toString(),
+    )
 
-    suspend fun getAuthTokens(): AuthTokens? {
-        val prefs = context.dataStore.data.first()
-        val access = prefs[KEY_AUTH_ACCESS] ?: return null
-        val refresh = prefs[KEY_AUTH_REFRESH] ?: return null
-        if (refresh.isBlank()) return null
-        return AuthTokens(access, refresh, prefs[KEY_AUTH_EXPIRES] ?: 0L)
+    internal class AuthTokenStore(private val store: DataStore<Preferences>) {
+        private fun Preferences.tokens(): AuthTokens? {
+            val access = this[KEY_AUTH_ACCESS] ?: return null
+            val refresh = this[KEY_AUTH_REFRESH]?.takeIf { it.isNotBlank() } ?: return null
+            // У сессии до обновления приложения ID отсутствует до следующего входа.
+            return AuthTokens(access, refresh, this[KEY_AUTH_EXPIRES] ?: 0L, this[KEY_AUTH_SESSION].orEmpty())
+        }
+
+        private fun MutablePreferences.writeTokens(tokens: AuthTokens?) {
+            if (tokens == null) {
+                remove(KEY_AUTH_ACCESS)
+                remove(KEY_AUTH_REFRESH)
+                remove(KEY_AUTH_EXPIRES)
+                remove(KEY_AUTH_SESSION)
+            } else {
+                this[KEY_AUTH_ACCESS] = tokens.access
+                this[KEY_AUTH_REFRESH] = tokens.refresh
+                this[KEY_AUTH_EXPIRES] = tokens.expiresAt
+                this[KEY_AUTH_SESSION] = tokens.sessionId
+            }
+        }
+
+        suspend fun get(): AuthTokens? = store.data.first().tokens()
+
+        suspend fun login(tokens: AuthTokens) {
+            store.edit { it.writeTokens(tokens) }
+        }
+
+        // Возвращает исходную пару только при совпадении сессии. Проверка и запись
+        // в одной транзакции, в том числе для разных экземпляров ApiClient.
+        private suspend fun editSession(session: AuthTokens, update: (AuthTokens) -> AuthTokens?): AuthTokens? {
+            var previous: AuthTokens? = null
+            store.edit { prefs ->
+                val current = prefs.tokens() ?: return@edit
+                if (current.sessionId != session.sessionId) return@edit
+                previous = current
+                val next = update(current)
+                if (next != current) prefs.writeTokens(next)
+            }
+            return previous
+        }
+
+        suspend fun current(session: AuthTokens): AuthTokens? = editSession(session) { it }
+
+        // При выходе и слиянии аккаунтов важен ID сессии, даже если токены уже сменились.
+        suspend fun replaceSession(session: AuthTokens, next: AuthTokens?): Boolean =
+            editSession(session) { next } != null
+
+        // Ответ refresh применим только к конкретной паре, включая отказ 400/401.
+        suspend fun finishRefresh(expected: AuthTokens, next: AuthTokens?): Boolean =
+            editSession(expected) { if (it == expected) next else it } == expected
     }
+
+    internal val authTokens = AuthTokenStore(context.dataStore)
+
+    suspend fun getAuthTokens(): AuthTokens? = authTokens.get()
 
     val authedFlow: Flow<Boolean> = context.dataStore.data.map {
         !(it[KEY_AUTH_REFRESH].isNullOrBlank())
     }
 
     suspend fun setAuthTokens(access: String, refresh: String, expiresAt: Long) {
-        context.dataStore.edit {
-            it[KEY_AUTH_ACCESS] = access
-            it[KEY_AUTH_REFRESH] = refresh
-            it[KEY_AUTH_EXPIRES] = expiresAt
+        authTokens.login(AuthTokens(access, refresh, expiresAt))
+    }
+
+    internal suspend fun clearSignedOutSubscriptions(): Boolean {
+        var cleared = false
+        context.dataStore.edit { prefs ->
+            if (prefs[KEY_AUTH_REFRESH].isNullOrBlank()) {
+                prefs.remove(KEY_SUBS)
+                prefs.remove(KEY_ACTIVE_SERVER)
+                prefs.remove(KEY_DAILY_TRIAL)
+                cleared = true
+            }
         }
+        return cleared
     }
 
     suspend fun clearAuthTokens() {
-        context.dataStore.edit {
-            it.remove(KEY_AUTH_ACCESS)
-            it.remove(KEY_AUTH_REFRESH)
-            it.remove(KEY_AUTH_EXPIRES)
-        }
+        val session = getAuthTokens() ?: return
+        authTokens.replaceSession(session, null)
     }
 
     // ─── Новости: прочитанные (локально, по id) ──────────────────────────────

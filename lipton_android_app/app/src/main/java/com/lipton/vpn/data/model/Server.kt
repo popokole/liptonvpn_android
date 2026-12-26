@@ -24,11 +24,13 @@ data class Server(
     val serviceName: String = "",
     val alterId: Int = 0,        // VMess
     val cipher: String = "auto", // VMess
-    val mode: String? = null,       // xhttp: auto | stream-up | packet-up
+    val mode: String? = null,       // xhttp: auto | stream-up | packet-up, grpc: gun | multi
     val headerType: String? = null, // tcp: http (obfuscation)
     val ping: Long? = null,
     val addedAt: Long = System.currentTimeMillis(),
     val xhttpExtra: JsonObject? = null,
+    val authority: String? = null, // gRPC :authority
+    val spx: String? = null,       // Reality spiderX
 )
 
 // Флаг страны — пара символов Regional Indicator (U+1F1E6…U+1F1FF). Регулярки

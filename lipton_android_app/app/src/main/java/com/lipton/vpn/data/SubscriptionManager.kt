@@ -1,6 +1,5 @@
 package com.lipton.vpn.data
 
-import android.util.Base64
 import com.google.gson.JsonParser
 import com.lipton.vpn.BuildConfig
 import com.lipton.vpn.data.model.Server
@@ -10,35 +9,67 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.ByteString.Companion.decodeBase64
 import java.io.IOException
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.URI
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-private const val SUBSCRIPTION_DOMAIN = "api.onlinemeetgb.online"
-private val LEGACY_SUBSCRIPTION_DOMAINS = listOf("api.videoload.tech", "sub.popokole.online")
-val SUBSCRIPTION_DOMAINS = listOf(SUBSCRIPTION_DOMAIN) + LEGACY_SUBSCRIPTION_DOMAINS
-
-internal fun normalizeSubscriptionUrl(url: String): String {
-    val httpsUrl = if (url.startsWith("liptonvpn://")) url.replaceFirst("liptonvpn://", "https://") else url
-    val parsed = runCatching { URI(httpsUrl) }.getOrNull() ?: return httpsUrl
-    val defaultPort = when (parsed.scheme) {
-        "https" -> 443
-        "http" -> 80
-        else -> return httpsUrl
+internal fun List<Subscription>.baseForAddition(normalizedUrl: String, isTrial: Boolean): List<Subscription> {
+    if (any { normalizeSubscriptionUrl(it.url) == normalizedUrl }) throw Exception("Такая подписка уже добавлена")
+    if (!isTrial && any { !it.isTrial }) {
+        throw Exception("Уже есть активная подписка. Удалите её перед добавлением новой.")
     }
-    if (parsed.rawUserInfo != null ||
-        LEGACY_SUBSCRIPTION_DOMAINS.none { it.equals(parsed.host, ignoreCase = true) } ||
-        (parsed.port != -1 && parsed.port != defaultPort)
-    ) return httpsUrl
+    return if (isTrial) this else emptyList()
+}
 
-    return buildString {
-        append("https://").append(SUBSCRIPTION_DOMAIN).append(parsed.rawPath)
-        parsed.rawQuery?.let { append('?').append(it) }
-        parsed.rawFragment?.let { append('#').append(it) }
+// Пинг не меняет версию подписки. Обновление меняет её даже в ту же миллисекунду.
+private fun Subscription.sameRevisionAs(previous: Subscription): Boolean =
+    id == previous.id && url == previous.url && addedAt == previous.addedAt && lastUpdated == previous.lastUpdated
+
+internal fun List<Subscription>.replaceIfUnchanged(
+    previous: List<Subscription>, replacement: Subscription,
+): List<Subscription> {
+    if (size != previous.size || indices.any { !this[it].sameRevisionAs(previous[it]) }) return this
+    return listOf(replacement)
+}
+
+internal fun List<Subscription>.mergeRefresh(
+    previous: Subscription, servers: List<Server>, userInfo: UserInfo, now: Long,
+): List<Subscription> = map { current ->
+    if (!current.sameRevisionAs(previous)) return@map current
+
+    val byId = current.servers.associateBy { it.id }
+    val refreshed = reuseServerIds(current.servers, servers).map { fresh ->
+        // Пока загружалась подписка, мог завершиться замер для того же профиля.
+        val old = byId[fresh.id]
+        if (old != null && old.copy(ping = fresh.ping) == fresh) old else fresh
+    }
+    current.copy(
+        url = normalizeSubscriptionUrl(current.url),
+        servers = refreshed,
+        userInfo = userInfo,
+        lastUpdated = maxOf(now, current.lastUpdated + 1),
+    )
+}
+
+internal fun List<Subscription>.mergePings(
+    previous: Subscription, pings: Map<String, Long?>,
+): List<Subscription> {
+    val measured = previous.servers.groupBy { it.id }
+    return map { current ->
+        if (current.id != previous.id || current.addedAt != previous.addedAt ||
+            normalizeSubscriptionUrl(current.url) != normalizeSubscriptionUrl(previous.url)
+        ) return@map current
+
+        current.copy(servers = current.servers.map { server ->
+            // Сравниваем весь профиль, включая прежний пинг, чтобы не затереть новый замер.
+            if (server.id in pings && measured[server.id]?.singleOrNull() == server) {
+                server.copy(ping = pings[server.id])
+            } else server
+        })
     }
 }
 
@@ -51,18 +82,7 @@ class SubscriptionManager(private val settings: SettingsManager) {
 
     // ─── Validation ───────────────────────────────────────────────────────────
 
-    fun validateUrl(url: String) {
-        val normalized = normalizeSubscriptionUrl(url)
-        val parsed = runCatching { java.net.URL(normalized) }.getOrElse {
-            throw IllegalArgumentException("Неверный формат ссылки")
-        }
-        if (SUBSCRIPTION_DOMAINS.none { it.equals(parsed.host, ignoreCase = true) }) {
-            throw IllegalArgumentException("Разрешены только ссылки с доменов ${SUBSCRIPTION_DOMAINS.joinToString()}")
-        }
-        if (parsed.protocol != "https" && parsed.protocol != "http") {
-            throw IllegalArgumentException("Ссылка должна начинаться с https://")
-        }
-    }
+    fun validateUrl(url: String) = validateSubscriptionUrl(url)
 
     // ─── Fetch ────────────────────────────────────────────────────────────────
 
@@ -74,7 +94,7 @@ class SubscriptionManager(private val settings: SettingsManager) {
             .header("User-Agent", "LiptonVPN/$appVersion (Android; ${android.os.Build.MODEL})")
             .header("X-App-Name", "LiptonVPN")
             .header("X-App-Version", appVersion)
-            .header("Accept", "text/plain, application/json, */*")
+            .header("Accept", "text/plain, application/octet-stream;q=0.9")
             .header("X-Hwid", hwid)
             .header("X-Device-OS", "Android")
             .header("X-Ver-OS", android.os.Build.VERSION.RELEASE)
@@ -93,96 +113,94 @@ class SubscriptionManager(private val settings: SettingsManager) {
             throw Exception("Ошибка сети — проверьте подключение к интернету")
         }
 
-        if (!response.isSuccessful) {
-            throw Exception(when (response.code) {
-                401, 403 -> "Подписка недействительна (${response.code})"
-                404      -> "Подписка не найдена — проверьте ссылку"
-                429      -> "Слишком много запросов — подождите немного"
-                in 500..599 -> "Ошибка сервера (${response.code}) — попробуйте позже"
-                else     -> "Ошибка сервера (${response.code})"
-            })
+        response.use {
+            if (!response.isSuccessful) {
+                throw Exception(when (response.code) {
+                    401, 403 -> "Подписка недействительна (${response.code})"
+                    404      -> "Подписка не найдена — проверьте ссылку"
+                    429      -> "Слишком много запросов — подождите немного"
+                    in 500..599 -> "Ошибка сервера (${response.code}) — попробуйте позже"
+                    else     -> "Ошибка сервера (${response.code})"
+                })
+            }
+
+            val userInfo = parseUserInfo(response.header("subscription-userinfo") ?: "")
+            val body = response.body?.string() ?: throw Exception("Пустой ответ от сервера")
+            SubscriptionParser.parseServers(body, response.header("Content-Type")) to userInfo
         }
-
-        val userInfo = parseUserInfo(response.header("subscription-userinfo") ?: "")
-        val body = response.body?.string() ?: throw Exception("Пустой ответ от сервера")
-        val content = decodeContent(body)
-        val servers = content.lines().mapNotNull { parseUri(it.trim()) }
-        if (servers.isEmpty()) throw Exception("В подписке нет серверов — обратитесь в поддержку")
-
-        Pair(servers, userInfo)
     }
 
     // ─── Subscription CRUD ────────────────────────────────────────────────────
 
     suspend fun add(url: String, isTrial: Boolean = false): Subscription {
-        val url = normalizeSubscriptionUrl(url)
+        val session = settings.getAuthTokens()?.sessionId
+        val normalized = normalizeSubscriptionUrl(url)
         validateUrl(url)
-        val existing = settings.getSubscriptions()
-        if (existing.any { normalizeSubscriptionUrl(it.url) == url }) throw Exception("Такая подписка уже добавлена")
+        settings.getSubscriptions().baseForAddition(normalized, isTrial)
 
-        if (!isTrial && existing.any { !it.isTrial }) {
-            throw Exception("Уже есть активная подписка. Удалите её перед добавлением новой.")
-        }
-
-        val (servers, userInfo) = fetchAndParse(url)
+        val (servers, userInfo) = fetchAndParse(normalized)
         val resolvedUserInfo = if (isTrial && userInfo.expire == 0L) {
             userInfo.copy(expire = System.currentTimeMillis() / 1000L + 3600L)
         } else userInfo
         val sub = Subscription(
             id       = UUID.randomUUID().toString(),
             name     = if (isTrial) "Пробный доступ" else "Подписка",
-            url      = url,
+            url      = normalized,
             isTrial  = isTrial,
             servers  = servers,
             userInfo = resolvedUserInfo,
         )
-        val baseList = if (!isTrial) existing.filter { !it.isTrial } else existing
-        settings.saveSubscriptions(baseList + sub)
+        // Повторяем проверку в момент записи: за время запроса список мог измениться.
+        settings.updateSubscriptionsForSession(session) { it.baseForAddition(normalized, isTrial) + sub }
         return sub
     }
 
     suspend fun refresh(subId: String) {
-        val subs = settings.getSubscriptions().toMutableList()
-        val idx = subs.indexOfFirst { it.id == subId }
-        if (idx < 0) return
-        val sub = subs[idx]
-        val url = normalizeSubscriptionUrl(sub.url)
-        val (newServers, userInfo) = fetchAndParse(url)
-        // Preserve id and addedAt for servers that already existed (matched by address+port+protocol)
-        val preserved = newServers.map { newSrv ->
-            val existing = sub.servers.find {
-                it.address == newSrv.address && it.port == newSrv.port && it.protocol == newSrv.protocol
-            }
-            if (existing != null) newSrv.copy(id = existing.id, addedAt = existing.addedAt) else newSrv
-        }
-        subs[idx] = sub.copy(url = url, servers = preserved, userInfo = userInfo, lastUpdated = System.currentTimeMillis())
-        settings.saveSubscriptions(subs)
+        val sub = settings.getSubscriptions().find { it.id == subId } ?: return
+        val (servers, userInfo) = fetchAndParse(sub.url)
+        settings.updateSubscriptions { it.mergeRefresh(sub, servers, userInfo, System.currentTimeMillis()) }
     }
 
     suspend fun remove(subId: String) {
-        val subs = settings.getSubscriptions().filter { it.id != subId }
-        settings.saveSubscriptions(subs)
+        settings.updateSubscriptions { current -> current.filterNot { it.id == subId } }
+    }
+
+    private suspend fun saveReplacement(
+        existing: List<Subscription>, sub: Subscription, sessionId: String?,
+    ): Boolean {
+        val saved = settings.updateSubscriptionsForSession(sessionId) { it.replaceIfUnchanged(existing, sub) }
+        return saved.singleOrNull()?.id == sub.id
     }
 
     // Подписка из аккаунта (liptonone.online): держим ровно одну подписку,
     // совпадающую с subscription_url. Если уже есть — просто обновляем серверы,
     // сохраняя id/выбор. Иначе заменяем список на эту единственную подписку.
-    suspend fun syncFromAccount(url: String) {
+    suspend fun syncFromAccount(url: String, session: String) {
         val u = normalizeSubscriptionUrl(url)
         validateUrl(u)
+        if (settings.getAuthTokens()?.sessionId != session) return
         val existing = settings.getSubscriptions()
-        val match = existing.find { normalizeSubscriptionUrl(it.url) == u }
-        if (match != null) { refresh(match.id); return }
+        val match = existing.find { !it.isTrial && normalizeSubscriptionUrl(it.url) == u }
         val (servers, userInfo) = fetchAndParse(u)
+        if (settings.getAuthTokens()?.sessionId != session) return
+        if (match != null) {
+            settings.updateSubscriptionsForSession(session) { current ->
+                current.mergeRefresh(match, servers, userInfo, System.currentTimeMillis()).map {
+                    if (it.id == match.id && it.url == u) it.copy(managed = true) else it
+                }
+            }
+            return
+        }
         val sub = Subscription(
             id       = UUID.randomUUID().toString(),
             name     = "Подписка",
             url      = u,
             isTrial  = false,
+            managed  = true,
             servers  = servers,
             userInfo = userInfo,
         )
-        settings.saveSubscriptions(listOf(sub))
+        check(saveReplacement(existing, sub, session)) { "Подписки изменились. Обновите список серверов." }
     }
 
     // ─── Пробный доступ из API (гостевой / «15 минут в день») ─────────────────
@@ -197,6 +215,11 @@ class SubscriptionManager(private val settings: SettingsManager) {
         val u = normalizeSubscriptionUrl(url)
         val parsed = runCatching { java.net.URL(u) }.getOrNull()
         if (parsed == null || parsed.protocol != "https") throw IllegalArgumentException("Неверная ссылка пробного доступа")
+        val session = settings.getAuthTokens()?.sessionId
+        val existing = settings.getSubscriptions()
+        check(existing.none { !it.isTrial && (it.userInfo.expire == 0L || it.userInfo.expire * 1000L > System.currentTimeMillis()) }) {
+            "Уже есть действующая подписка"
+        }
         val (servers, userInfo) = fetchAndParse(u)
         val sub = Subscription(
             id       = UUID.randomUUID().toString(),
@@ -206,22 +229,18 @@ class SubscriptionManager(private val settings: SettingsManager) {
             servers  = servers,
             userInfo = userInfo.copy(expire = expiresAtMs / 1000L),
         )
-        settings.saveSubscriptions(listOf(sub))
+        check(settings.getAuthTokens()?.sessionId == session && saveReplacement(existing, sub, session)) {
+            "Подписки изменились. Попробуйте ещё раз"
+        }
         return sub
     }
 
     // ─── Ping ─────────────────────────────────────────────────────────────────
 
-    suspend fun pingAll(subId: String) = withContext(Dispatchers.IO) {
-        val subs = settings.getSubscriptions().toMutableList()
-        val idx = subs.indexOfFirst { it.id == subId }
-        if (idx < 0) return@withContext
-
-        val sub = subs[idx]
+    suspend fun pingAll(subId: String) = withContext<Unit>(Dispatchers.IO) {
+        val sub = settings.getSubscriptions().find { it.id == subId } ?: return@withContext
         val pings = measureServers(sub.servers) { s -> measurePing(s.address, s.port) }
-        val pingedServers = sub.servers.map { it.copy(ping = pings[it.id]) }
-        subs[idx] = sub.copy(servers = pingedServers)
-        settings.saveSubscriptions(subs)
+        settings.updateSubscriptions { it.mergePings(sub, pings) }
     }
 
     private fun measurePing(host: String, port: Int): Long? {
@@ -252,22 +271,55 @@ class SubscriptionManager(private val settings: SettingsManager) {
             expire   = map["expire"]   ?: 0,
         )
     }
+}
 
-    private fun decodeContent(raw: String): String {
-        val t = raw.trim()
-        return try {
-            val decoded = String(Base64.decode(t, Base64.DEFAULT), Charsets.UTF_8)
-            if (decoded.contains("://")) decoded else t
-        } catch (e: Exception) {
-            t
+internal object SubscriptionParser {
+    private val markup = Regex("""<\s*[!?/a-zA-Z]""")
+    private val uuid = Regex("""(?i)(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})""")
+
+    fun parseServers(raw: String, contentType: String? = null): List<Server> {
+        val mime = contentType?.substringBefore(';')?.trim()?.lowercase()
+        val content = decodeContent(raw)
+        require(mime != "text/html" && mime != "application/xhtml+xml" && !markup.containsMatchIn(content)) {
+            "Вместо подписки сервер вернул веб-страницу"
         }
+        val servers = content.lineSequence().mapNotNull { parseUri(it.trim()) }.toList()
+        require(servers.isNotEmpty()) { "В подписке нет серверов — обратитесь в поддержку" }
+        return servers
     }
 
-    private fun parseUri(line: String): Server? = when {
-        line.startsWith("vless://")  -> parseVless(line)
-        line.startsWith("vmess://")  -> parseVmess(line)
-        line.startsWith("trojan://") -> parseTrojan(line)
-        else -> null
+    private fun decodeContent(raw: String): String {
+        val text = raw.trim().removePrefix("\uFEFF").trimStart()
+        if ("://" in text) return text
+        return text.decodeBase64()?.utf8()?.removePrefix("\uFEFF") ?: text
+    }
+
+    private fun parseUri(line: String): Server? {
+        // Пропускаем чужие протоколы, но не заменяем кэш частью повреждённой подписки.
+        val server = when {
+            line.startsWith("vless://")  -> parseVless(line)
+            line.startsWith("vmess://")  -> parseVmess(line)
+            line.startsWith("trojan://") -> parseTrojan(line)
+            else -> return null
+        }
+        return requireNotNull(server) { "В подписке неверные данные сервера" }
+    }
+
+    private fun parseUuid(value: String?): String {
+        require(value != null && uuid.matches(value))
+        return value
+    }
+
+    private fun parsePort(uri: java.net.URI): Int {
+        // URI.port возвращает -1 и при отсутствии порта, и при пустом порте после двоеточия.
+        val endpoint = uri.rawAuthority.substringAfterLast('@').substringAfterLast(']')
+        return parsePort(if (':' in endpoint) endpoint.substringAfter(':') else null)
+    }
+
+    private fun parsePort(raw: String?): Int {
+        if (raw == null) return 443
+        require(raw.isNotEmpty() && raw.all { it in '0'..'9' })
+        return raw.toInt().also { require(it in 1..65535) }
     }
 
     // Splits "key=val=with=equals" on the FIRST '=' only, then URL-decodes the value.
@@ -295,8 +347,9 @@ class SubscriptionManager(private val settings: SettingsManager) {
 
         val u = java.net.URI(cleanUri)
         val params = parseQueryParams(u.rawQuery)
-        val host = u.host ?: return@runCatching null
+        val host = u.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
         val network = params["type"] ?: "tcp"
+        val security = params["security"] ?: "none"
         val xhttpExtra = if (network == "xhttp" || network == "splithttp") {
             params["extra"]?.let { raw ->
                 runCatching { JsonParser.parseString(raw).asJsonObject }.getOrNull()
@@ -308,20 +361,22 @@ class SubscriptionManager(private val settings: SettingsManager) {
         Server(
             protocol    = "vless",
             address     = host,
-            port        = u.port.takeIf { it > 0 } ?: 443,
-            uuid        = u.userInfo ?: "",
+            port        = parsePort(u),
+            uuid        = parseUuid(u.userInfo),
             remark      = remark.ifBlank { host },
             network     = network,
-            security    = params["security"] ?: "none",
+            security    = security,
             flow        = params["flow"] ?: "",
             sni         = params["sni"] ?: host,
             pbk         = params["pbk"] ?: "",
             sid         = params["sid"] ?: "",
+            spx         = params["spx"]?.takeIf { security == "reality" && it.isNotBlank() },
             fp          = params["fp"] ?: "chrome",
             path        = params["path"] ?: "/",
             host        = params["host"] ?: "",
             alpn        = params["alpn"] ?: "",
             serviceName = params["serviceName"] ?: "",
+            authority   = params["authority"]?.takeIf { network == "grpc" && it.isNotBlank() },
             mode        = mode,
             headerType  = params["headerType"]?.ifBlank { null },
             xhttpExtra  = xhttpExtra,
@@ -329,19 +384,41 @@ class SubscriptionManager(private val settings: SettingsManager) {
     }.getOrNull()
 
     private fun parseVmess(uri: String): Server? = runCatching {
-        val json = String(Base64.decode(uri.removePrefix("vmess://"), Base64.DEFAULT))
+        val json = uri.removePrefix("vmess://").decodeBase64()?.utf8() ?: return null
         val obj = JsonParser.parseString(json).asJsonObject
+        val address = obj["add"]?.asJsonPrimitive?.takeIf { it.isString }?.asString ?: return null
+        val host = when {
+            address.startsWith('[') -> address
+            ':' in address -> "[$address]"
+            else -> java.net.IDN.toASCII(address, java.net.IDN.USE_STD3_ASCII_RULES)
+        }
+        require(host.isNotBlank() && java.net.URI("vpn://$host").host == host)
+        val network = obj["net"]?.asString ?: "tcp"
+        val grpc = network == "grpc"
+        fun text(key: String) = obj[key]?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.asString?.takeIf { it.isNotBlank() }
+        val alpn = obj["alpn"]?.takeIf { it.isJsonArray }?.asJsonArray
+            ?.filter { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.joinToString(",") { it.asString } ?: text("alpn").orEmpty()
+        // В ссылках VMess для gRPC имя сервиса, authority и режим также передают через path, host и type.
+        val serviceName = if (grpc) text("serviceName") ?: text("path") else null
+        val authority = if (grpc) text("authority") ?: text("host") else null
+        val mode = if (grpc) text("mode") ?: text("type")?.takeIf { it == "multi" } else null
         Server(
             protocol  = "vmess",
-            address   = obj["add"]?.asString ?: return null,
-            port      = obj["port"]?.asString?.toIntOrNull() ?: 443,
-            uuid      = obj["id"]?.asString ?: "",
-            remark    = obj["ps"]?.asString ?: obj["add"]?.asString ?: "",
-            network   = obj["net"]?.asString ?: "tcp",
+            address   = address,
+            port      = parsePort(obj["port"]?.asJsonPrimitive?.asString),
+            uuid      = parseUuid(obj["id"]?.asJsonPrimitive?.takeIf { it.isString }?.asString),
+            remark    = obj["ps"]?.asString ?: address,
+            network   = network,
             security  = obj["tls"]?.asString ?: "none",
-            sni       = obj["sni"]?.asString ?: obj["add"]?.asString ?: "",
+            sni       = obj["sni"]?.asString ?: address,
             path      = obj["path"]?.asString ?: "/",
             host      = obj["host"]?.asString ?: "",
+            alpn      = alpn,
+            serviceName = serviceName.orEmpty(),
+            authority = authority,
+            mode      = mode,
             alterId   = obj["aid"]?.asString?.toIntOrNull() ?: 0,
             cipher    = obj["scy"]?.asString ?: "auto",
         )
@@ -357,20 +434,26 @@ class SubscriptionManager(private val settings: SettingsManager) {
 
         val u = java.net.URI(cleanUri)
         val params = parseQueryParams(u.rawQuery)
-        val host = u.host ?: return@runCatching null
+        val host = u.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val password = u.userInfo ?: return@runCatching null
+        require(password.isNotBlank() && password.none { it.isISOControl() || it == '\uFFFD' })
+        val network = params["type"] ?: "tcp"
 
         Server(
             protocol   = "trojan",
             address    = host,
-            port       = u.port.takeIf { it > 0 } ?: 443,
-            password   = u.userInfo ?: "",
+            port       = parsePort(u),
+            password   = password,
             remark     = remark.ifBlank { host },
-            network    = params["type"] ?: "tcp",
+            network    = network,
             security   = params["security"] ?: "tls",
             sni        = params["sni"] ?: host,
             fp         = params["fp"] ?: "chrome",
             path       = params["path"] ?: "/",
             host       = params["host"] ?: "",
+            alpn       = params["alpn"] ?: "",
+            serviceName = params["serviceName"] ?: "",
+            authority  = params["authority"]?.takeIf { network == "grpc" && it.isNotBlank() },
             mode       = params["mode"]?.ifBlank { null },
             headerType = params["headerType"]?.ifBlank { null },
         )

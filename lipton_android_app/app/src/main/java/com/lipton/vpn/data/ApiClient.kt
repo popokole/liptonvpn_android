@@ -2,7 +2,9 @@ package com.lipton.vpn.data
 
 import android.os.Build
 import com.google.gson.Gson
+import com.google.gson.JsonParseException
 import com.lipton.vpn.BuildConfig
+import com.lipton.vpn.data.SettingsManager.AuthTokens
 import com.lipton.vpn.data.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -20,9 +22,13 @@ import java.util.concurrent.TimeUnit
 // Клиент бэкенда Lipton (liptonone.online). Токены хранит в SettingsManager
 // (DataStore), прозрачно обновляет access по refresh при 401. Платформа — android.
 // Логика повторяет десктопный electron/api-client.js.
-class ApiClient(private val settings: SettingsManager) {
+class ApiClient internal constructor(
+    private val tokens: SettingsManager.AuthTokenStore,
+    private val transport: (suspend (String, String, Any?, String?) -> Resp)? = null,
+) {
+    constructor(settings: SettingsManager) : this(settings.authTokens)
 
-    // code — внутренний код клиента (network / unauthorized / invalid);
+    // code — внутренний код клиента (network / unauthorized / session_changed);
     // serverCode — error.code из ответа бэкенда (conflict, not_found, ...).
     class ApiException(
         message: String,
@@ -51,14 +57,14 @@ class ApiClient(private val settings: SettingsManager) {
 
     private val refreshMutex = Mutex()
 
-    private data class Resp(val status: Int, val body: String)
+    internal data class Resp(val status: Int, val body: String)
 
     private fun ua() = "LiptonVPN/${BuildConfig.VERSION_NAME} (Android; ${Build.MODEL})"
 
     // ─── Низкоуровневый запрос ──────────────────────────────────────────────
 
     private suspend fun raw(method: String, path: String, bodyObj: Any?, token: String?): Resp =
-        withContext(Dispatchers.IO) {
+        transport?.invoke(method, path, bodyObj, token) ?: withContext(Dispatchers.IO) {
             val builder = Request.Builder()
                 .url(API_BASE + path)
                 .header("Accept", "application/json")
@@ -95,58 +101,68 @@ class ApiClient(private val settings: SettingsManager) {
 
     // ─── Токены ─────────────────────────────────────────────────────────────
 
-    private suspend fun saveTokens(t: TokenPair) {
-        val access = t.accessToken ?: return
-        val refresh = t.refreshToken ?: return
-        settings.setAuthTokens(access, refresh, System.currentTimeMillis() + t.expiresIn * 1000L)
+    private fun TokenPair.toTokens(previous: AuthTokens? = null): AuthTokens? {
+        val access = accessToken?.takeIf { it.isNotBlank() } ?: return null
+        val refresh = refreshToken?.takeIf { it.isNotBlank() } ?: return null
+        val expiresAt = System.currentTimeMillis() + expiresIn * 1000L
+        return previous?.copy(access = access, refresh = refresh, expiresAt = expiresAt)
+            ?: AuthTokens(access, refresh, expiresAt)
     }
 
-    suspend fun isAuthed(): Boolean = settings.getAuthTokens() != null
+    private fun unauthorized() = ApiException("Сессия истекла, войдите снова", 401, "unauthorized")
+
+    // Старый запрос не должен переводить новый аккаунт на экран входа.
+    private fun sessionChanged() = ApiException("Сессия изменилась", code = "session_changed")
+
+    suspend fun isAuthed(): Boolean = tokens.get() != null
 
     suspend fun logout() {
-        try { authed("POST", "/auth/logout", null) } catch (_: Exception) {}
-        settings.clearAuthTokens()
+        val session = tokens.get() ?: return
+        try { authed("POST", "/auth/logout", null, session) } catch (_: Exception) {}
+        tokens.replaceSession(session, null)
     }
 
-    // refresh: true = обновлено; ApiException(code="invalid") = токен явно отклонён.
-    // Транзиентный сбой (сеть/5xx) НЕ трогает сессию.
-    private suspend fun doRefresh(): Boolean = refreshMutex.withLock {
-        val t = settings.getAuthTokens() ?: throw ApiException("Сессия истекла", 401, "invalid")
+    private suspend fun doRefresh(session: AuthTokens): Unit = refreshMutex.withLock {
+        val current = tokens.current(session) ?: throw sessionChanged()
+        if (current != session) return@withLock // Другой запрос уже обновил эту сессию.
+
         val r = try {
-            raw("POST", "/auth/refresh", mapOf("refresh_token" to t.refresh), null)
+            raw("POST", "/auth/refresh", mapOf("refresh_token" to current.refresh), null)
         } catch (_: ApiException) {
-            return false // сеть — не разлогиниваем
+            null
         }
-        if (r.status == 200) {
-            val pair = parse<TokenPair>(r.body)
-            if (pair.accessToken != null) { saveTokens(pair); return true }
+        if (r?.status == 401 || r?.status == 400) {
+            if (!tokens.finishRefresh(current, null)) throw sessionChanged()
+            throw unauthorized()
         }
-        if (r.status == 401 || r.status == 400) throw ApiException("Сессия истекла", 401, "invalid")
-        false
+        // Сеть, 5xx и неполный ответ не означают, что сервер отклонил токен.
+        val next = if (r?.status == 200) {
+            try { parse<TokenPair?>(r.body)?.toTokens(current) } catch (_: JsonParseException) { null }
+        } else null
+        if (next == null) throw ApiException("Нет связи с сервером, попробуйте позже", code = "network")
+        if (!tokens.finishRefresh(current, next)) throw sessionChanged()
     }
 
     // authed — запрос с Bearer и одной попыткой refresh при 401.
-    private suspend fun authed(method: String, path: String, bodyObj: Any?, retry: Boolean = false): String {
-        val t = settings.getAuthTokens()
-        val r = raw(method, path, bodyObj, t?.access)
-        if (r.status == 401 && !retry) {
-            val ok = try { doRefresh() } catch (e: ApiException) {
-                if (e.code == "invalid") settings.clearAuthTokens()
-                throw ApiException("Сессия истекла, войдите снова", 401, "unauthorized")
-            }
-            if (ok) return authed(method, path, bodyObj, true)
-            // Refresh не прошёл из-за сети (сервер токен НЕ отклонял): сессия жива,
-            // это не «войдите снова». Раньше здесь был unauthorized, и экран
-            // переключался на вход — например сразу после обновления, пока нет сети.
-            throw ApiException("Нет связи с сервером, попробуйте позже", 0, "network")
+    private suspend fun authed(method: String, path: String, bodyObj: Any?, session: AuthTokens? = null): String {
+        val initial = session ?: tokens.get() ?: throw unauthorized()
+        var r = raw(method, path, bodyObj, initial.access)
+        if (r.status == 401) {
+            doRefresh(initial)
+            // После выхода из mutex вход мог смениться. Не берём Bearer другого аккаунта.
+            val retry = tokens.current(initial) ?: throw sessionChanged()
+            r = raw(method, path, bodyObj, retry.access)
         }
+        // A late response from a signed-out account must not populate a new one.
+        if (tokens.get()?.sessionId != initial.sessionId) throw sessionChanged()
         if (r.status >= 400) throw failure(r, "Ошибка ${r.status}")
         return r.body
     }
 
     /** Запрос с авторизацией, если вход выполнен, иначе — без неё (баннеры). */
     private suspend fun optionalAuthed(method: String, path: String, bodyObj: Any?): String {
-        if (settings.getAuthTokens() != null) return authed(method, path, bodyObj)
+        val session = tokens.get()
+        if (session != null) return authed(method, path, bodyObj, session)
         val r = raw(method, path, bodyObj, null)
         if (r.status >= 400) throw failure(r, "Ошибка ${r.status}")
         return r.body
@@ -156,10 +172,10 @@ class ApiClient(private val settings: SettingsManager) {
 
     suspend fun deviceExchange(code: String) {
         val r = raw("POST", "/auth/device/exchange", mapOf("code" to code), null)
-        val pair = if (r.status < 400) parse<TokenPair>(r.body) else null
-        if (r.status >= 400 || pair?.accessToken == null)
+        val pair = if (r.status < 400) parse<TokenPair?>(r.body)?.toTokens() else null
+        if (pair == null)
             throw ApiException(errMsg(r, "Неверный или истёкший код"), r.status)
-        saveTokens(pair)
+        tokens.login(pair)
     }
 
     suspend fun emailRequest(email: String) {
@@ -169,10 +185,10 @@ class ApiClient(private val settings: SettingsManager) {
 
     suspend fun emailVerify(email: String, code: String) {
         val r = raw("POST", "/auth/verify", mapOf("type" to "email", "identifier" to email, "code" to code), null)
-        val pair = if (r.status < 400) parse<TokenPair>(r.body) else null
-        if (r.status >= 400 || pair?.accessToken == null)
+        val pair = if (r.status < 400) parse<TokenPair?>(r.body)?.toTokens() else null
+        if (pair == null)
             throw ApiException(errMsg(r, "Неверный код"), r.status)
-        saveTokens(pair)
+        tokens.login(pair)
     }
 
     suspend fun tgInit(): TgInit {
@@ -186,8 +202,8 @@ class ApiClient(private val settings: SettingsManager) {
     suspend fun tgPoll(linkToken: String): Boolean {
         val r = raw("POST", "/auth/telegram/poll", mapOf("link_token" to linkToken), null)
         if (r.status >= 400) throw ApiException(errMsg(r, "Сессия входа истекла"), r.status)
-        val pair = if (r.body.isNotBlank()) parse<TokenPair>(r.body) else null
-        return if (pair?.accessToken != null) { saveTokens(pair); true } else false
+        val pair = if (r.body.isNotBlank()) parse<TokenPair?>(r.body)?.toTokens() else null
+        return if (pair != null) { tokens.login(pair); true } else false
     }
 
     // ─── Данные аккаунта ────────────────────────────────────────────────────
@@ -404,10 +420,12 @@ class ApiClient(private val settings: SettingsManager) {
     // Смена почты. Если адрес был у другого аккаунта, аккаунты объединяются и приходят
     // токены «выжившего» — сохраняем их. true — токены заменены.
     suspend fun changeEmail(newEmail: String, code: String): Boolean {
-        val body = authed("POST", "/auth/email/change", mapOf("new_email" to newEmail, "code" to code))
-        val pair = try { parse<TokenPair>(body) } catch (_: Exception) { null }
-        if (pair?.accessToken != null && pair.refreshToken != null) { saveTokens(pair); return true }
-        return false
+        val session = tokens.get() ?: throw unauthorized()
+        val body = authed("POST", "/auth/email/change", mapOf("new_email" to newEmail, "code" to code), session)
+        val pair = try { parse<TokenPair?>(body)?.toTokens() } catch (_: JsonParseException) { null }
+        if (pair == null) return false
+        if (!tokens.replaceSession(session, pair)) throw sessionChanged()
+        return true
     }
 
     // Привязка почты, если её ещё нет (вход был через Telegram).

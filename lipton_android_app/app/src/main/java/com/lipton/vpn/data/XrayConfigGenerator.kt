@@ -16,6 +16,10 @@ object XrayConfigGenerator {
         // «Подробные логи» в профиле → info вместо warning (по просьбе поддержки).
         verbose: Boolean = false,
     ): String {
+        require(socksPort in 1..65535) { "Порт SOCKS должен быть от 1 до 65535" }
+        require(httpPort in 1..65535) { "Порт HTTP должен быть от 1 до 65535" }
+        require(socksPort != httpPort) { "Порты SOCKS и HTTP должны различаться" }
+
         val outbound = when (server.protocol) {
             "vless"  -> vlessOutbound(server)
             "vmess"  -> vmessOutbound(server)
@@ -24,6 +28,19 @@ object XrayConfigGenerator {
         }
 
         val rules = mutableListOf<Map<String, Any>>()
+
+        // TunnelProbe должен проверять туннель даже при совпадении с исключениями.
+        rules += mapOf(
+            "type" to "field",
+            "inboundTag" to listOf("http"),
+            "domain" to listOf(
+                "full:connectivitycheck.gstatic.com",
+                "full:cp.cloudflare.com",
+                "full:speed.cloudflare.com",
+                "full:ajax.googleapis.com",
+            ),
+            "outboundTag" to "proxy",
+        )
 
         if (bypassDomains.isNotEmpty()) {
             rules += mapOf(
@@ -176,7 +193,7 @@ object XrayConfigGenerator {
                     "serverName" to s.sni,
                     "publicKey" to s.pbk,
                     "shortId" to s.sid,
-                    "spiderX" to s.path,
+                    "spiderX" to (s.spx?.takeIf { it.isNotBlank() } ?: "/"),
                 )
             }
             "tls" -> {
@@ -185,7 +202,7 @@ object XrayConfigGenerator {
                     "serverName" to s.sni,
                     "allowInsecure" to false,
                     "fingerprint" to s.fp,
-                    "alpn" to if (s.alpn.isNotBlank()) s.alpn.split(",") else emptyList<String>(),
+                    "alpn" to s.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() },
                 )
             }
             else -> ss["security"] = "none"
@@ -196,7 +213,11 @@ object XrayConfigGenerator {
                 "path" to s.path,
                 "headers" to if (s.host.isNotBlank()) mapOf("Host" to s.host) else emptyMap<String, String>(),
             )
-            "grpc" -> ss["grpcSettings"] = mapOf("serviceName" to s.serviceName)
+            "grpc" -> ss["grpcSettings"] = buildMap<String, Any> {
+                put("serviceName", s.serviceName)
+                put("multiMode", s.mode.equals("multi", ignoreCase = true))
+                s.authority?.takeIf { it.isNotBlank() }?.let { put("authority", it) }
+            }
             "h2"   -> ss["httpSettings"] = mapOf("path" to s.path, "host" to if (s.host.isNotBlank()) listOf(s.host) else emptyList<String>())
             "httpupgrade" -> ss["httpupgradeSettings"] = mapOf("path" to s.path, "host" to s.host.ifBlank { s.sni })
             "xhttp", "splithttp" -> {

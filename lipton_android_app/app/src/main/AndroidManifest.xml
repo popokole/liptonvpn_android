@@ -1,13 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-          xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Сетевые разрешения -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-    <!-- VPN разрешение -->
-    <uses-permission android:name="android.permission.BIND_VPN_SERVICE" />
 
     <!-- Уведомления (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -65,6 +61,7 @@
                 <data android:scheme="liptonvpn" android:host="sub.popokole.online" />
                 <data android:scheme="liptonvpn" android:host="api.videoload.tech" />
                 <data android:scheme="liptonvpn" android:host="api.onlinemeetgb.online" />
+                <data android:scheme="liptonvpn" android:host="api.diskparington.online" />
             </intent-filter>
             <meta-data
                 android:name="android.app.shortcuts"
@@ -111,7 +108,7 @@
         <!-- Home screen widget -->
         <receiver
             android:name=".widget.LiptonWidget"
-            android:exported="true"
+            android:exported="false"
             android:label="LiptonVPN">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -121,13 +118,6 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/appwidget_info" />
         </receiver>
-
-        <!-- WorkManager -->
-        <provider
-            android:name="androidx.work.impl.WorkManagerInitializer"
-            android:authorities="${applicationId}.workmanager-init"
-            android:exported="false"
-            tools:node="remove" />
 
         <!-- Boot receiver -->
         <receiver

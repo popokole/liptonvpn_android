@@ -145,7 +145,7 @@ fun PaymentScreen(vm: MainViewModel, onClose: () -> Unit, onOpenChange: () -> Un
             try {
                 val st = vm.api.paymentStatus(id)
                 when (st.status) {
-                    "succeeded" -> { phase = "ok"; vm.clearPendingPromo(); vm.syncAccountSubscription() }
+                    "succeeded" -> { phase = "ok"; vm.clearPendingPromo(); vm.refreshAccount() }
                     "failed", "canceled" -> { phase = "fail" }
                 }
             } catch (_: Exception) {}
@@ -211,7 +211,7 @@ fun PaymentScreen(vm: MainViewModel, onClose: () -> Unit, onOpenChange: () -> Un
                                                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                                 phase = "wait"
                                             } else if (res.status == "succeeded") {
-                                                phase = "ok"; vm.clearPendingPromo(); vm.syncAccountSubscription()
+                                                phase = "ok"; vm.clearPendingPromo(); vm.refreshAccount()
                                             } else { err = "Не удалось создать платёж" }
                                         } catch (e: ApiClient.ApiException) {
                                             // 409 «используйте смену тарифа» — другой тариф при активной подписке.

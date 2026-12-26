@@ -42,7 +42,7 @@ jobs:
 
       - name: Build & Sign Release APK
         working-directory: lipton_android_app
-        run: gradle assembleRelease --no-daemon
+        run: gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
         env:
           KEYSTORE_PATH:          ${{ github.workspace }}/lipton_android_app/app/lipton.jks
           SIGNING_KEY_ALIAS:      ${{ secrets.SIGNING_KEY_ALIAS }}
@@ -52,6 +52,15 @@ jobs:
       - name: Get version from tag
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+
+      - name: Verify native libraries, release version and signing
+        run: |
+          apk="lipton_android_app/app/build/outputs/apk/release/app-release.apk"
+          python3 scripts/verify-android-release.py "$apk"
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$tools/apksigner" verify "$apk"
+          version="$("$tools/aapt" dump badging "$apk" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")"
+          test "v$version" = "$GITHUB_REF_NAME"
 
       - name: Rename APK
         run: |

@@ -1,6 +1,5 @@
 package com.lipton.vpn.ui.tabs
 
-import com.lipton.vpn.data.defaultServer
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -75,6 +74,7 @@ import com.lipton.vpn.UiState
 import com.lipton.vpn.data.TrafficLedger
 import com.lipton.vpn.data.model.Tariff
 import com.lipton.vpn.data.model.flagEmoji
+import com.lipton.vpn.service.LiptonVpnService
 import com.lipton.vpn.service.LiptonVpnService.VpnStatus
 import com.lipton.vpn.ui.components.AuroraTone
 import com.lipton.vpn.ui.components.BannerSlot
@@ -129,6 +129,7 @@ fun HomeTab(
     state: UiState,
     viewModel: MainViewModel,
     activity: ComponentActivity,
+    onConnect: () -> Unit,
     onOpenServers: () -> Unit,
     onPay: (periodId: String?) -> Unit,
     onPromo: () -> Unit,
@@ -141,6 +142,13 @@ fun HomeTab(
     val guest = state.guest
     val daily = state.dailyTrial
     val noSub = guest == null && daily == null && state.accountStatus != null && !hasActiveSubscription(state)
+
+    val onDisconnect: () -> Unit = {
+        val status = LiptonVpnService.vpnState
+        if (status == VpnStatus.CONNECTING || status == VpnStatus.CONNECTED) {
+            viewModel.disconnect(activity)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.loadConfigIfNeeded()
@@ -189,7 +197,8 @@ fun HomeTab(
                 state = state,
                 stats = stats,
                 tone = tone,
-                onToggle = { viewModel.handleConnectToggle(activity) },
+                onConnect = onConnect,
+                onDisconnect = onDisconnect,
                 onOpenServers = onOpenServers,
             )
             Spacer(Modifier.height(32.dp))
@@ -213,7 +222,8 @@ fun HomeTab(
                 state = state,
                 stats = stats,
                 tone = tone,
-                onToggle = { viewModel.handleConnectToggle(activity) },
+                onConnect = onConnect,
+                onDisconnect = onDisconnect,
                 onOpenServers = onOpenServers,
             )
             Spacer(Modifier.height(((screenH - 650).coerceIn(32, 136)).dp))
@@ -231,7 +241,8 @@ private fun ConnectHero(
     state: UiState,
     stats: StatsState,
     tone: AuroraTone,
-    onToggle: () -> Unit,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
     onOpenServers: () -> Unit,
 ) {
     val c = LiptonTheme.colors
@@ -245,7 +256,7 @@ private fun ConnectHero(
         // «● ЗАЩИЩЕНО»
         val eyebrow = when (st) {
             VpnStatus.CONNECTED -> "Защищено"
-            VpnStatus.CONNECTING -> "Подключение…"
+            VpnStatus.CONNECTING -> if (state.reconnecting) "Переподключение…" else "Подключение…"
             VpnStatus.DISCONNECTING -> "Отключение…"
             VpnStatus.ERROR -> "Не удалось подключиться"
             VpnStatus.DISCONNECTED -> "Не защищено"
@@ -316,15 +327,18 @@ private fun ConnectHero(
         val btnMod = Modifier.widthIn(min = 200.dp)
         when {
             connected -> GlassPillButton(
-                "Отключить", onClick = onToggle, icon = LiptonIcons.Power,
+                "Отключить", onClick = onDisconnect, icon = LiptonIcons.Power,
                 tone = if (tone == AuroraTone.BYPASS) ButtonTone.BYPASS else ButtonTone.ACCENT, modifier = btnMod,
             )
-            busy -> PrimaryButton(
-                if (st == VpnStatus.CONNECTING) "Подключение…" else "Отключение…", onClick = {},
+            st == VpnStatus.CONNECTING -> PrimaryButton(
+                "Отменить", onClick = onDisconnect, icon = LiptonIcons.Close, tone = ButtonTone.WARN, modifier = btnMod,
+            )
+            st == VpnStatus.DISCONNECTING -> PrimaryButton(
+                "Отключение…", onClick = {},
                 tone = ButtonTone.WARN, loading = true, enabled = false, modifier = btnMod,
             )
-            st == VpnStatus.ERROR -> PrimaryButton("Повторить", onClick = onToggle, icon = LiptonIcons.Refresh, tone = ButtonTone.WARN, modifier = btnMod)
-            else -> PrimaryButton("Подключить", onClick = onToggle, icon = LiptonIcons.Power, tone = ButtonTone.WARN, modifier = btnMod)
+            st == VpnStatus.ERROR -> PrimaryButton("Повторить", onClick = onConnect, icon = LiptonIcons.Refresh, tone = ButtonTone.WARN, modifier = btnMod)
+            else -> PrimaryButton("Подключить", onClick = onConnect, icon = LiptonIcons.Power, tone = ButtonTone.WARN, modifier = btnMod)
         }
         Spacer(Modifier.height(16.dp))
 
@@ -337,7 +351,7 @@ private fun ConnectHero(
 private fun ServerChip(state: UiState, onClick: () -> Unit) {
     val c = LiptonTheme.colors
     val servers = state.subscriptions.flatMap { it.servers }
-    val active = servers.find { it.id == state.activeServerId } ?: servers.defaultServer()
+    val active = state.displayServer(servers)
     val shape = RoundedCornerShape(percent = 50)
     Row(
         Modifier
@@ -354,7 +368,7 @@ private fun ServerChip(state: UiState, onClick: () -> Unit) {
     ) {
         if (active == null) {
             Icon(LiptonIcons.Globe, null, tint = c.text2, modifier = Modifier.size(20.dp))
-            Text("Серверов пока нет", style = MaterialTheme.typography.labelLarge, color = c.text)
+            Text(if (state.hasTunnel) "Сервер убран из подписки" else "Серверов пока нет", style = MaterialTheme.typography.labelLarge, color = c.text)
         } else {
             if (active.isAutoBalance()) {
                 Box(
@@ -451,7 +465,7 @@ private fun SeesYouTile(state: UiState, stats: StatsState, connected: Boolean, t
     val c = LiptonTheme.colors
     val ip = stats.ip?.takeIf { stats.ipViaVpn == connected }
     val servers = state.subscriptions.flatMap { it.servers }
-    val active = servers.find { it.id == state.activeServerId } ?: servers.defaultServer()
+    val active = state.displayServer(servers)
     val code = ip?.countryCode ?: if (connected) active?.countryCode() else null
     val place = listOfNotNull(ip?.country?.takeIf { it.isNotBlank() }, ip?.city?.takeIf { it.isNotBlank() })
         .joinToString(" · ")

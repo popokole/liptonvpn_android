@@ -18,6 +18,7 @@ data class Subscription(
     val lastUpdated: Long = System.currentTimeMillis(),
     val servers: List<Server> = emptyList(),
     val userInfo: UserInfo = UserInfo(),
+    val managed: Boolean = false,
 )
 
 fun UserInfo.usedBytes(): Long = upload + download

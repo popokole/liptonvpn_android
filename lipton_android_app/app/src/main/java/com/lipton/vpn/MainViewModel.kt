@@ -1,6 +1,7 @@
 package com.lipton.vpn
 
 import com.lipton.vpn.data.defaultServer
+import com.lipton.vpn.data.selectedServer
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,12 +17,16 @@ import android.os.IBinder
 import androidx.activity.result.ActivityResultLauncher
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lipton.vpn.BuildConfig
 import com.lipton.vpn.R
 import com.lipton.vpn.data.ApiClient
-import com.lipton.vpn.data.SUBSCRIPTION_DOMAINS
+import com.lipton.vpn.data.validateSubscriptionUrl
 import com.lipton.vpn.data.normalizeSubscriptionUrl
 import com.lipton.vpn.data.BannerLogic
 import com.lipton.vpn.data.SettingsManager
@@ -45,6 +50,7 @@ import com.lipton.vpn.data.model.SubOverlay
 import com.lipton.vpn.data.model.Subscription
 import com.lipton.vpn.data.model.displayName
 import com.lipton.vpn.service.LiptonVpnService
+import com.lipton.vpn.service.LiptonNotificationHelper
 import com.lipton.vpn.ui.theme.AppTheme
 import com.lipton.vpn.util.HapticManager
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +67,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingDeque
 
 sealed class ConnectionError {
     object Timeout         : ConnectionError()
@@ -75,6 +81,7 @@ sealed class ConnectionError {
 
 data class UiState(
     val status:              LiptonVpnService.VpnStatus = LiptonVpnService.VpnStatus.DISCONNECTED,
+    val reconnecting:        Boolean            = false,
     val subscriptions:       List<Subscription> = emptyList(),
     val activeServerId:      String?            = null,
     val bypassRu:            Boolean            = true,
@@ -131,7 +138,19 @@ data class UiState(
     val bypassDomainDates:   Map<String, Long>  = emptyMap(),
     val verboseLogs:         Boolean            = false,
     val cardUnlinkAvailableAt: String?          = null,    // из ответа 409 card_unlink_cooldown
-)
+) {
+    val hasTunnel: Boolean get() = status != LiptonVpnService.VpnStatus.DISCONNECTED && status != LiptonVpnService.VpnStatus.ERROR
+
+    fun displayServer(servers: List<Server> = subscriptions.flatMap { it.servers }): Server? =
+        servers.selectedServer(activeServerId, hasTunnel)
+
+    fun selectionAfter(next: LiptonVpnService.VpnStatus, target: String?): String? =
+        when (next) {
+            LiptonVpnService.VpnStatus.DISCONNECTED, LiptonVpnService.VpnStatus.ERROR ->
+                subscriptions.flatMap { it.servers }.selectedServer(activeServerId, false)?.id
+            else -> target ?: activeServerId
+        }
+}
 
 /**
  * Пробная сессия (гостевая или «15 минут в день»): до какого момента действует
@@ -208,11 +227,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var vpnService:            LiptonVpnService?              = null
     private var vpnPermissionLauncher: ActivityResultLauncher<Intent>? = null
 
-    private val recentConnectionLogs = mutableListOf<String>()
-    private var connectionTimeoutJob: Job? = null
+    private val recentConnectionLogs = ArrayDeque<String>(100)
+    private val accountSync = Mutex()
 
     // Log debouncing — batch xray log lines to avoid per-line recomposition
-    private val pendingLogLines  = ConcurrentLinkedQueue<String>()
+    private val pendingLogLines  = LinkedBlockingDeque<String>(500)
     private val logFlushPending  = AtomicBoolean(false)
 
     private fun logAction(message: String) {
@@ -236,25 +255,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     when (newStatus) {
                         LiptonVpnService.VpnStatus.CONNECTING -> {
                             synchronized(recentConnectionLogs) { recentConnectionLogs.clear() }
-                            startConnectionTimeout()
-                            if (state.value.hapticEnabled) HapticManager.connect(getApplication())
+
+                            if (!svc.reconnecting && state.value.hapticEnabled) HapticManager.connect(getApplication())
                         }
                         LiptonVpnService.VpnStatus.CONNECTED -> {
-                            connectionTimeoutJob?.cancel()
+
                             if (state.value.hapticEnabled) HapticManager.success(getApplication())
                         }
                         LiptonVpnService.VpnStatus.ERROR -> {
-                            connectionTimeoutJob?.cancel()
+
                             if (state.value.hapticEnabled) HapticManager.error(getApplication())
                         }
-                        else -> connectionTimeoutJob?.cancel()
+                        else -> Unit
                     }
                     _state.update {
                         it.copy(
                             status = newStatus,
+                        activeServerId = it.selectionAfter(newStatus, svc.targetServerId),
+                            reconnecting = svc.reconnecting,
                             connectionError = when (newStatus) {
                                 LiptonVpnService.VpnStatus.ERROR      -> classifyConnectionError()
-                                LiptonVpnService.VpnStatus.CONNECTED  -> null
+                                LiptonVpnService.VpnStatus.CONNECTING,
+                            LiptonVpnService.VpnStatus.CONNECTED  -> null
                                 else                                   -> it.connectionError
                             },
                         )
@@ -262,16 +284,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 svc.logListener = { line ->
                     if (_state.value.status == LiptonVpnService.VpnStatus.CONNECTING) {
-                        synchronized(recentConnectionLogs) { recentConnectionLogs.add(line) }
+                        synchronized(recentConnectionLogs) {
+                            if (recentConnectionLogs.size == 100) recentConnectionLogs.removeFirst()
+                            recentConnectionLogs.addLast(line)
+                        }
                     }
-                    pendingLogLines.add(line)
+                    if (!pendingLogLines.offerLast(line)) {
+                        pendingLogLines.pollFirst()
+                        pendingLogLines.offerLast(line)
+                    }
                     // Start a flush job only if none is pending — at most one per 150ms
                     if (logFlushPending.compareAndSet(false, true)) {
                         viewModelScope.launch {
                             kotlinx.coroutines.delay(150)
                             logFlushPending.set(false)
                             val batch = buildList<String> {
-                                while (true) add(pendingLogLines.poll() ?: break)
+                                repeat(500) { add(pendingLogLines.pollFirst() ?: return@buildList) }
                             }
                             if (batch.isNotEmpty()) {
                                 _state.update { st ->
@@ -281,12 +309,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                _state.update { it.copy(status = svc.status) }
+                _state.update { it.copy(status = svc.status, reconnecting = svc.reconnecting,
+                    activeServerId = it.selectionAfter(svc.status, svc.targetServerId)) }
             }
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             vpnService = null
-            _state.update { it.copy(status = LiptonVpnService.VpnStatus.DISCONNECTED) }
+            _state.update { it.copy(status = LiptonVpnService.VpnStatus.DISCONNECTED, reconnecting = false,
+                activeServerId = it.selectionAfter(LiptonVpnService.VpnStatus.DISCONNECTED, null)) }
         }
     }
 
@@ -316,12 +346,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     sub.isTrial && sub.userInfo.expire > 0L && sub.userInfo.expire < now && normalizeSubscriptionUrl(sub.url) !in own
                 }
                 if (expired.isNotEmpty()) {
-                    expired.forEach { sub ->
-                        subManager.remove(sub.id)
-                        logAction("Пробный доступ истёк — подписка удалена")
+                    val removed = mutableListOf<Subscription>()
+                    settings.updateSubscriptions { list ->
+                        list.filterNot { current ->
+                            val stale = current.isTrial && expired.any { it.id == current.id &&
+                                it.lastUpdated == current.lastUpdated && it.url == current.url }
+                            if (stale) removed.add(current)
+                            stale
+                        }
                     }
-                    if (state.value.status == LiptonVpnService.VpnStatus.CONNECTED ||
-                        state.value.status == LiptonVpnService.VpnStatus.CONNECTING) {
+                    if (removed.isEmpty()) { delay(1_000); continue }
+                    if (isVpnActive() && removed.any { sub -> sub.servers.any { it.id == state.value.activeServerId } }) {
                         disconnect(getApplication())
                         logAction("VPN отключён: срок пробного доступа истёк")
                     }
@@ -335,12 +370,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun manualCheckUpdate(): Boolean {
+        if (BuildConfig.BUILD_TYPE == "preview") return false
         val info = UpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
         _state.update { it.copy(updateInfo = info) }
         return info != null
     }
 
     private suspend fun doCheckUpdate() {
+        if (BuildConfig.BUILD_TYPE == "preview") return
         val info = runCatching { UpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME) }.getOrNull()
         if (info != null) {
             _state.update { it.copy(updateInfo = info) }
@@ -357,7 +394,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun checkClipboard(context: Context, text: String?) {
         if (text.isNullOrBlank()) return
         val url = text.trim()
-        if (SUBSCRIPTION_DOMAINS.none { url.startsWith("https://$it/") } && !url.startsWith("liptonvpn://")) return
+        if (runCatching { validateSubscriptionUrl(url) }.isFailure) return
         viewModelScope.launch {
             val last = settings.getClipboardLastImported()
             if (last == url) return@launch
@@ -403,22 +440,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         connect(context, nextServer.id)
     }
 
-    private fun startConnectionTimeout() {
-        connectionTimeoutJob?.cancel()
-        connectionTimeoutJob = viewModelScope.launch {
-            delay(20_000)
-            if (state.value.status == LiptonVpnService.VpnStatus.CONNECTING) {
-                disconnect(getApplication())
-                _state.update { it.copy(connectionError = ConnectionError.Timeout) }
-            }
-        }
-    }
-
     private fun classifyConnectionError(): ConnectionError {
         val logs = synchronized(recentConnectionLogs) {
             recentConnectionLogs.joinToString("\n")
         }.lowercase()
         return when {
+            logs.contains("vpn traffic timeout") || logs.contains("xray startup timeout") ||
             logs.contains("i/o timeout") ||
             logs.contains("connection timed out") ||
             logs.contains("context deadline exceeded") -> ConnectionError.Timeout
@@ -502,6 +529,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadInitialData() {
         viewModelScope.launch {
+            settings.repairServerIds()
             val subs            = settings.getSubscriptions()
             val bypassRu        = settings.getBypassRu()
             val bypassDomains   = settings.getBypassDomains()
@@ -530,7 +558,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(
                     subscriptions       = subs,
-                    activeServerId      = activeId,
+                    activeServerId      = if (it.hasTunnel) vpnService?.targetServerId ?: it.activeServerId ?: activeId else activeId,
                     bypassRu            = bypassRu,
                     bypassDomains       = bypassDomains,
                     autostart           = autostart,
@@ -549,7 +577,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             // Вошёл в аккаунт → тихо тянем актуальную подписку с сервера.
-            if (authed) launch { syncAccountSubscription() }
+            val accountLoad = if (authed) launch { syncAccountSubscription() } else null
             // Конфиг нужен и до входа (кнопка «15 минут без регистрации»), баннеры — всем.
             loadConfigIfNeeded()
             loadBanners()
@@ -559,11 +587,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             // Background refresh + ping on startup
-            if (subs.isNotEmpty()) {
+            if (subs.isNotEmpty() || authed) {
                 launch {
+                    accountLoad?.join()
                     val now = System.currentTimeMillis()
-                    val stale = subs.filter { sub ->
-                        !sub.isTrial && (now - sub.lastUpdated) > 6 * 3_600_000L
+                    val stale = settings.getSubscriptions().filter { sub ->
+                        !authed && !sub.isTrial && (now - sub.lastUpdated) > 6 * 3_600_000L
                     }
                     if (stale.isNotEmpty()) {
                         logAction("Обновление конфигов серверов...")
@@ -591,8 +620,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun observeSettings() {
         viewModelScope.launch {
+            settings.activeServerIdFlow.distinctUntilChanged().collect { activeId ->
+                _state.update { current ->
+                    if (current.hasTunnel || activeId == null ||
+                        current.subscriptions.none { sub -> sub.servers.any { it.id == activeId } }) current
+                    else current.copy(activeServerId = activeId)
+                }
+            }
+        }
+        viewModelScope.launch {
             settings.subscriptionsFlow.collect { subs ->
-                _state.update { it.copy(subscriptions = subs) }
+                _state.update { current ->
+                    val servers = subs.flatMap { it.servers }
+                    val id = if (current.hasTunnel) current.activeServerId else current.displayServer(servers)?.id
+                    current.copy(subscriptions = subs, activeServerId = id)
+                }
             }
         }
         viewModelScope.launch {
@@ -626,17 +668,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun handleConnectToggle(context: Context) {
         val st = state.value.status
-        if (st == LiptonVpnService.VpnStatus.CONNECTING ||
-            st == LiptonVpnService.VpnStatus.DISCONNECTING) return
+        if (st == LiptonVpnService.VpnStatus.DISCONNECTING) return
 
-        if (st == LiptonVpnService.VpnStatus.CONNECTED) {
+        if (st == LiptonVpnService.VpnStatus.CONNECTING || st == LiptonVpnService.VpnStatus.CONNECTED) {
             disconnect(context)
             return
         }
 
-        val serverId = state.value.activeServerId
-            ?: state.value.subscriptions.flatMap { it.servers }.defaultServer()?.id
-            ?: return
+        val serverId = state.value.displayServer()?.id ?: return
 
         val permIntent = VpnService.prepare(context)
         if (permIntent != null) {
@@ -647,16 +686,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connect(context: Context, serverId: String) {
-        val name = state.value.subscriptions.flatMap { it.servers }
-            .find { it.id == serverId }?.displayName() ?: serverId
-        logAction("Подключение к: $name")
+        if (state.value.subscriptions.none { sub -> sub.servers.any { it.id == serverId } }) {
+            showError("Список обновился. Выберите сервер ещё раз.")
+            return
+        }
+        logAction("Подключение к серверу")
         viewModelScope.launch { settings.setActiveServerId(serverId) }
         _state.update { it.copy(activeServerId = serverId) }
 
         Intent(context, LiptonVpnService::class.java).apply {
             action = LiptonVpnService.ACTION_START
             putExtra(LiptonVpnService.EXTRA_SERVER_ID, serverId)
-            context.startForegroundService(this)
+            try {
+                ContextCompat.startForegroundService(context, this)
+            } catch (_: IllegalStateException) {
+                showError("Система запретила запуск VPN. Откройте приложение и повторите попытку.")
+            } catch (_: SecurityException) {
+                showError("Для подключения требуется разрешение на VPN.")
+            }
         }
     }
 
@@ -669,12 +716,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectServer(context: Context, serverId: String) {
-        val name = state.value.subscriptions.flatMap { it.servers }
-            .find { it.id == serverId }?.displayName() ?: serverId
-        logAction("Выбран сервер: $name")
+        if (state.value.subscriptions.none { sub -> sub.servers.any { it.id == serverId } }) {
+            showError("Список обновился. Выберите сервер ещё раз.")
+            return
+        }
+        logAction("Выбран сервер")
         viewModelScope.launch { settings.setActiveServerId(serverId) }
         _state.update { it.copy(activeServerId = serverId) }
-        if (state.value.status == LiptonVpnService.VpnStatus.CONNECTED) {
+        if (state.value.status == LiptonVpnService.VpnStatus.CONNECTED ||
+            state.value.status == LiptonVpnService.VpnStatus.CONNECTING) {
             connect(context, serverId)
         }
     }
@@ -727,9 +777,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var failed = false
             if (state.value.isAuthed) {
                 try {
-                    val me = api.getSubscription()
-                    _state.update { applySubscriptionView(it, me) }
-                    me.subscriptionUrl?.takeIf { it.isNotBlank() }?.let { subManager.syncFromAccount(it) }
+                    failed = !syncAccountSubscription()
+                } catch (cancel: CancellationException) {
+                    throw cancel
                 } catch (_: Exception) {
                     failed = true
                 }
@@ -781,25 +831,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // Тянет /me/subscription. Если есть subscription_url — заводит/обновляет
     // единственную подписку. Если подписки нет — ставим флаг accountNoSub
     // (экран предложит оплатить).
-    suspend fun syncAccountSubscription() {
+    suspend fun syncAccountSubscription(): Boolean = accountSync.withLock {
+        val owner = settings.getAuthTokens()?.sessionId ?: return@withLock false
         _state.update { it.copy(accountSyncing = true) }
         try {
             val me = api.getSubscription()
+            if (settings.getAuthTokens()?.sessionId != owner) return@withLock false
             val url = me.subscriptionUrl
             val hasSub = !url.isNullOrBlank() &&
                 me.status != "none" && me.status != "expired" && me.status != "canceled"
+            var synced = true
             if (hasSub) {
-                try { subManager.syncFromAccount(url!!) } catch (_: Exception) { /* оффлайн — оставляем кэш */ }
+                try {
+                    subManager.syncFromAccount(url!!, owner)
+                    if (state.value.dailyTrial != null && settings.getAuthTokens()?.sessionId == owner &&
+                        settings.getSubscriptions().any { !it.isTrial && normalizeSubscriptionUrl(it.url) == normalizeSubscriptionUrl(url) }) {
+                        settings.setDailyTrial(null)
+                        _state.update { it.copy(dailyTrial = null) }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    synced = false
+                    logAction("Не удалось обновить серверы. Сохранённые профили не изменены.")
+                    showError("Не удалось обновить список серверов. Повторите попытку позже.")
+                }
+            } else if (me.status in setOf("none", "expired", "canceled")) {
+                // Убираем только подписки из аккаунта при явном отказе сервера.
+                // Сетевой сбой или неполный ответ не должны стереть рабочие профили.
+                val previous = state.value.activeServerId
+                var removedActive = false
+                settings.updateSubscriptionsForSession(owner) { current ->
+                    removedActive = current.any { sub -> sub.managed && sub.servers.any { it.id == previous } }
+                    current.filterNot { it.managed }
+                }
+                if (removedActive && previous == state.value.activeServerId &&
+                    settings.getAuthTokens()?.sessionId == owner && isVpnActive()) disconnect(getApplication())
+            } else {
+                showError("Сервис не вернул ссылку подписки. Обновите список серверов позже.")
+                return@withLock false
+            }
+            if (settings.getAuthTokens()?.sessionId != owner) return@withLock false
+            if (hasSub && state.value.accountPeriodEnd != me.currentPeriodEnd && state.value.accountStatus != null) {
+                LiptonNotificationHelper.clearSubscriptionNotifications(getApplication())
             }
             _state.update { applySubscriptionView(it, me).copy(accountNoSub = !hasSub, accountSyncing = false) }
             loadProfile()
+            synced
         } catch (e: ApiClient.ApiException) {
+            if (settings.getAuthTokens()?.sessionId?.let { it != owner } == true) return@withLock false
             if (e.code == "unauthorized") {
                 // сессия умерла — на экран входа
+                LiptonNotificationHelper.clearSubscriptionNotifications(getApplication())
                 _state.update { it.copy(isAuthed = false, accountSyncing = false) }
             } else {
                 _state.update { it.copy(accountSyncing = false, errorMessage = e.message) }
             }
+            false
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (settings.getAuthTokens()?.sessionId == owner) showError("Не удалось обновить подписку.")
+            false
+        } finally {
+            _state.update { it.copy(accountSyncing = false) }
         }
     }
 
@@ -825,7 +920,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 disconnect(getApplication())
             }
             api.logout()
-            settings.saveSubscriptions(emptyList())
+            if (settings.getAuthTokens() != null) return@launch
+            LiptonNotificationHelper.clearSubscriptionNotifications(getApplication())
+            if (!settings.clearSignedOutSubscriptions()) return@launch
+            clearLogs()
             _state.update {
                 it.copy(
                     isAuthed = false, subscriptions = emptyList(), activeServerId = null,
@@ -850,10 +948,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.value.isAuthed) return
         viewModelScope.launch {
             try {
+                val owner = settings.getAuthTokens()?.sessionId ?: return@launch
                 val me = api.getMe()
-                _state.update { it.copy(me = me) }
+                if (settings.getAuthTokens()?.sessionId == owner) _state.update { it.copy(me = me) }
             } catch (e: ApiClient.ApiException) {
-                if (e.code == "unauthorized") _state.update { it.copy(isAuthed = false) }
+                if (e.code == "unauthorized" && settings.getAuthTokens() == null) _state.update { it.copy(isAuthed = false) }
             } catch (_: Exception) {}
         }
         refreshDevices()
@@ -865,8 +964,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.value.isAuthed) return
         viewModelScope.launch {
             try {
+                val owner = settings.getAuthTokens()?.sessionId ?: return@launch
                 val d = api.getDevices()
-                _state.update { it.copy(devices = d.devices ?: emptyList(), deviceLimit = d.deviceLimit ?: it.deviceLimit) }
+                if (settings.getAuthTokens()?.sessionId == owner) {
+                    _state.update { it.copy(devices = d.devices ?: emptyList(), deviceLimit = d.deviceLimit ?: it.deviceLimit) }
+                }
             } catch (_: Exception) {}
         }
     }
@@ -888,7 +990,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 block()
             } catch (e: ApiClient.ApiException) {
-                if (e.code == "unauthorized") _state.update { it.copy(isAuthed = false) }
+                if (e.code == "unauthorized" && settings.getAuthTokens() == null) _state.update { it.copy(isAuthed = false) }
                 _state.update { it.copy(errorMessage = e.message) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -918,23 +1020,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * переподключаемся к тому же серверу.
      */
     fun relinkSubscription(context: Context) = profileAction("relink") {
-        val oldActive = activeServer()?.displayName()
-        val res = api.relinkSubscription(state.value.linkVersion.takeIf { it > 0 })
-        val url = res.subscriptionUrl
-        if (!url.isNullOrBlank()) {
-            try { subManager.syncFromAccount(url) } catch (_: Exception) {}
+        val owner = settings.getAuthTokens()?.sessionId ?: return@profileAction
+        accountSync.withLock {
+            if (settings.getAuthTokens()?.sessionId != owner) return@withLock
+            val oldActive = activeServer()
+            val oldSaved = settings.getActiveServerId()
+            val oldId = state.value.activeServerId
+            val wasConnected = state.value.status == LiptonVpnService.VpnStatus.CONNECTED
+            val res = api.relinkSubscription(state.value.linkVersion.takeIf { it > 0 })
+            if (settings.getAuthTokens()?.sessionId != owner) return@withLock
+            _state.update { applySubscriptionView(it, res) }
+            val fresh = try {
+                val url = res.subscriptionUrl?.takeIf { it.isNotBlank() } ?: error("missing subscription")
+                subManager.syncFromAccount(url, owner)
+                settings.getSubscriptions().firstOrNull {
+                    !it.isTrial && normalizeSubscriptionUrl(it.url) == normalizeSubscriptionUrl(url)
+                }?.servers.orEmpty()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (settings.getAuthTokens()?.sessionId != owner) return@withLock
+            if (fresh.isEmpty()) {
+                if (isVpnActive() && state.value.activeServerId == oldId) disconnect(context)
+                showError("Ссылка обновлена, но новые серверы не загрузились. Обновите список серверов.")
+                refreshDevices()
+                return@withLock
+            }
+            val selected = state.value.activeServerId
+            val next = fresh.find { it.id == selected }
+                ?: fresh.find { it.remark == oldActive?.remark && it.network == oldActive?.network }
+                ?: fresh.find { it.displayName() == oldActive?.displayName() && it.network == oldActive?.network }
+                ?: fresh.defaultServer()
+            val changedManually = selected != null && selected != oldId && fresh.any { it.id == selected }
+            if (next != null && !changedManually && settings.selectForSession(owner, oldSaved, next.id)) {
+                if (settings.getAuthTokens()?.sessionId != owner) return@withLock
+                _state.update { it.copy(activeServerId = next.id) }
+                if (wasConnected && state.value.status == LiptonVpnService.VpnStatus.CONNECTED) connect(context, next.id)
+            }
+            _state.update { it.copy(errorMessage = "Ссылка обновлена — подключите другие устройства заново") }
+            refreshDevices()
         }
-        val servers = settings.getSubscriptions().flatMap { it.servers }
-        val next = servers.find { it.displayName() == oldActive } ?: servers.defaultServer()
-        if (next != null) settings.setActiveServerId(next.id)
-        _state.update {
-            applySubscriptionView(it, res).copy(
-                activeServerId = next?.id ?: it.activeServerId,
-                errorMessage = "Ссылка обновлена — подключите другие устройства заново",
-            )
-        }
-        if (next != null && state.value.status == LiptonVpnService.VpnStatus.CONNECTED) connect(context, next.id)
-        refreshDevices()
     }
 
     /** Отмена подписки: заканчивается сразу, остаток не возвращается, карта удаляется. */
@@ -1017,7 +1144,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun reconnectIfConnected(context: Context) {
         val st = state.value
         if (st.status != LiptonVpnService.VpnStatus.CONNECTED) return
-        val id = st.activeServerId ?: st.subscriptions.flatMap { it.servers }.defaultServer()?.id ?: return
+        val id = st.displayServer()?.id ?: return
         connect(context, id)
     }
 
@@ -1037,7 +1164,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun activeServer(): Server? {
         val all = state.value.subscriptions.flatMap { it.servers }
-        return all.find { it.id == state.value.activeServerId } ?: all.defaultServer()
+        return state.value.displayServer(all)
     }
 
     // ─── Новости и статус серверов ───────────────────────────────────────────
@@ -1144,8 +1271,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         while (true) {
             val srv = activeServer()
             val ms = if (srv != null) com.lipton.vpn.data.PingCalibration.shown(tcpPing(srv.address, srv.port)) else null
-            if (ms != null) {
-                _stats.update { s -> s.copy(pingMs = ms, pingHistory = (s.pingHistory + ms).takeLast(120)) }
+            _stats.update { s ->
+                s.copy(pingMs = ms, pingHistory = if (ms == null) s.pingHistory else (s.pingHistory + ms).takeLast(120))
             }
             delay(30_000)
         }
@@ -1257,7 +1384,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (e: ApiClient.ApiException) {
-                if (e.code == "unauthorized") _state.update { it.copy(isAuthed = false) }
+                if (e.code == "unauthorized" && settings.getAuthTokens() == null) _state.update { it.copy(isAuthed = false) }
                 _change.update { it.copy(loading = false, error = e.message ?: "Не удалось загрузить варианты") }
             } catch (e: Exception) {
                 _change.update { it.copy(loading = false, error = e.message ?: "Не удалось загрузить варианты") }
@@ -1444,9 +1571,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         state.value.status == LiptonVpnService.VpnStatus.CONNECTING
 
     private suspend fun removeSubscriptionsByUrl(url: String?) {
-        val subs = settings.getSubscriptions()
-        val left = subs.filterNot { (url != null && it.url == url) || it.isTrial }
-        if (left.size != subs.size) settings.saveSubscriptions(left)
+        val target = url?.let(::normalizeSubscriptionUrl) ?: return
+        val removedIds = mutableSetOf<String>()
+        settings.updateSubscriptions { list ->
+            list.filterNot { sub ->
+                val remove = sub.isTrial && normalizeSubscriptionUrl(sub.url) == target
+                if (remove) removedIds.addAll(sub.servers.map { it.id })
+                remove
+            }
+        }
+        if (isVpnActive() && state.value.activeServerId in removedIds) disconnect(getApplication())
     }
 
     /**
@@ -1458,6 +1592,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cfgMinutes = state.value.appConfig?.guestMinutes ?: 15
         return try {
             val res = api.guestTrial(settings.getHwid(), BuildConfig.VERSION_NAME)
+            if (settings.getAuthTokens() != null) return TrialStart.Failed("Аккаунт уже подключён")
             val url = res.subscriptionUrl?.takeIf { it.isNotBlank() }
                 ?: return TrialStart.Failed("Сервер не выдал ссылку — попробуйте позже")
             val expires = parseIsoMillis(res.expiresAt) ?: (System.currentTimeMillis() + cfgMinutes * 60_000L)
@@ -1503,7 +1638,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (g.ended) return
         _state.update { it.copy(guest = g.copy(ended = true)) }
         viewModelScope.launch {
-            if (isVpnActive()) disconnect(getApplication())
             finishGuestStorage(g.toStored(state.value.guestRetryAt))
             logAction("Пробный доступ закончился")
         }
@@ -1529,7 +1663,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val minutes = state.value.appConfig?.guestMinutes ?: 15
             try {
+                val owner = settings.getAuthTokens()?.sessionId ?: throw ApiClient.ApiException("Сначала войдите в аккаунт")
                 val res = api.dailyTrial()
+                if (settings.getAuthTokens()?.sessionId != owner) {
+                    _state.update { it.copy(profileBusy = null) }
+                    return@launch
+                }
                 val url = res.subscriptionUrl?.takeIf { it.isNotBlank() } ?: throw ApiClient.ApiException("Сервер не выдал ссылку — попробуйте позже")
                 val expires = parseIsoMillis(res.expiresAt) ?: (System.currentTimeMillis() + minutes * 60_000L)
                 val sub = subManager.addTrialFromApi(url, expires, "15 минут бесплатно")
@@ -1544,7 +1683,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 logAction("15 минут бесплатно: доступ включён")
-                if (first != null) handleConnectToggle(context)
+                if (first != null && !isVpnActive()) handleConnectToggle(context)
             } catch (e: ApiClient.ApiException) {
                 _state.update { it.copy(profileBusy = null) }
                 when {
@@ -1572,12 +1711,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val d = state.value.dailyTrial ?: return
         _state.update { it.copy(dailyTrial = null) }
         viewModelScope.launch {
-            if (isVpnActive()) disconnect(getApplication())
             removeSubscriptionsByUrl(d.subscriptionUrl)
             settings.setDailyTrial(null)
-            _state.update { it.copy(errorMessage = "15 минут закончились — оформите подписку, чтобы продолжить") }
             logAction("15 минут бесплатно закончились")
             if (state.value.isAuthed) syncAccountSubscription()
+            val now = System.currentTimeMillis() / 1000
+            val paid = settings.getSubscriptions().any { !it.isTrial && (it.userInfo.expire == 0L || it.userInfo.expire > now) }
+            if (!paid && state.value.isAuthed && state.value.accountNoSub && state.value.dailyTrial == null) {
+                _state.update { it.copy(errorMessage = "15 минут закончились — оформите подписку, чтобы продолжить") }
+            }
         }
     }
 
@@ -1737,7 +1879,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
-        connectionTimeoutJob?.cancel()
+
         changePollJob?.cancel()
         vpnService?.statusListener = null
         vpnService?.logListener    = null
