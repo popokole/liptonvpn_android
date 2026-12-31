@@ -71,6 +71,7 @@ import com.lipton.vpn.data.BannerLogic
 import com.lipton.vpn.ui.components.AppBannerCard
 import com.lipton.vpn.ui.components.AppBannerScreen
 import com.lipton.vpn.ui.components.AuroraBackground
+import com.lipton.vpn.ui.components.Snowfall
 import com.lipton.vpn.ui.components.bannerUrl
 import com.lipton.vpn.ui.components.AuroraLayout
 import com.lipton.vpn.ui.components.ConnectionErrorSheet
@@ -227,6 +228,7 @@ fun MainScreen(
         ) { layout ->
             AuroraBackground(tone = auroraToneFor(state), layout = layout)
         }
+        if (routeTab == LiptonTab.HOME && !state.loading) Snowfall()
 
         if (state.loading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -11,8 +11,8 @@ android {
         applicationId "com.lipton.vpn"
         minSdk 24
         targetSdk 34
-        versionCode 50
-        versionName "1.5.0"
+        versionCode 51
+        versionName "1.5.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // Ship only ABIs that contain both Xray and tun2socks.
